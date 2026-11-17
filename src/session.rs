@@ -423,7 +423,7 @@ impl Session {
                 Ok(())
             });
         }
-        let child = cmd.spawn().with_context(|| format!("starting {}", self.real.display()))?;
+        let child = crate::retry::spawn_now(&mut cmd).with_context(|| format!("starting {}", self.real.display()))?;
         drop(slave);
         nix::fcntl::fcntl(pty.master.as_raw_fd(), nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK))?;
         self.parser = new_parser(&ws);

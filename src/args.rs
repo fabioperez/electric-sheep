@@ -129,8 +129,9 @@ fn is_executable(p: &Path) -> bool {
 
 /// The real claude: config, then PATH (skipping anything that resolves to
 /// us), then well-known install locations.
-pub fn find_real_claude(configured: Option<&str>) -> Option<PathBuf> {
+pub fn find_real_claude(configured: Option<&str>, wait: Wait) -> Option<PathBuf> {
     find_real(
+        wait,
         "claude",
         configured,
         &[".local/bin/claude", ".claude/local/claude", ".local/share/fnm/aliases/default/bin/claude"],
@@ -139,8 +140,9 @@ pub fn find_real_claude(configured: Option<&str>) -> Option<PathBuf> {
 }
 
 /// The real pi, found the same way.
-pub fn find_real_pi(configured: Option<&str>) -> Option<PathBuf> {
+pub fn find_real_pi(configured: Option<&str>, wait: Wait) -> Option<PathBuf> {
     find_real(
+        wait,
         "pi",
         configured,
         &[".local/bin/pi", ".npm-global/bin/pi", ".local/share/fnm/aliases/default/bin/pi", ".bun/bin/pi"],
@@ -148,7 +150,23 @@ pub fn find_real_pi(configured: Option<&str>) -> Option<PathBuf> {
     )
 }
 
-fn find_real(name: &str, configured: Option<&str>, home_rel: &[&str], absolute: &[&str]) -> Option<PathBuf> {
+/// Whether a lookup waits out a self-update in progress (see retry.rs).
+#[derive(Clone, Copy)]
+pub enum Wait {
+    /// About to run it: a missing binary may be mid-update.
+    ForUpdate,
+    /// Setup and reporting: missing means not installed.
+    No,
+}
+
+fn find_real(wait: Wait, name: &str, configured: Option<&str>, home_rel: &[&str], absolute: &[&str]) -> Option<PathBuf> {
+    match wait {
+        Wait::ForUpdate => crate::retry::until_found(|| find_real_once(name, configured, home_rel, absolute)),
+        Wait::No => find_real_once(name, configured, home_rel, absolute),
+    }
+}
+
+fn find_real_once(name: &str, configured: Option<&str>, home_rel: &[&str], absolute: &[&str]) -> Option<PathBuf> {
     let me = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
     let not_me = |p: &Path| is_executable(p) && p.canonicalize().ok() != me;
     if let Some(c) = configured.map(PathBuf::from).filter(|p| not_me(p)) {

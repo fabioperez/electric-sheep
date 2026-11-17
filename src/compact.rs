@@ -144,7 +144,8 @@ pub fn start(real: &Path, flags: &[String], session_id: &str, cwd: &Path) -> Opt
             Ok(())
         });
     }
-    let child = cmd.spawn().ok()?;
+    // No waiting here: the caller tries again next tick.
+    let child = crate::retry::spawn_now(&mut cmd).ok()?;
     Some((child, lock))
 }
 

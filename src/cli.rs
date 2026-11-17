@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 
-use crate::args::{find_real_claude, find_real_pi};
+use crate::args::{Wait, find_real_claude, find_real_pi};
 use crate::herdr;
 use crate::state::{Config, Status, config_path, now, shim_dir};
 
@@ -218,7 +218,7 @@ pub fn signal(sel: &[String], wake: bool) -> Result<()> {
 pub fn install(write_rc: bool) -> Result<()> {
     let exe = std::env::current_exe()?.canonicalize()?;
     let mut cfg = Config::load();
-    let real = find_real_claude(cfg.real_claude.as_deref()).context("could not find the real `claude` binary; install Claude Code first")?;
+    let real = find_real_claude(cfg.real_claude.as_deref(), Wait::No).context("could not find the real `claude` binary; install Claude Code first")?;
     let dir = shim_dir();
     std::fs::create_dir_all(&dir)?;
     let shim = dir.join("claude");
@@ -227,7 +227,7 @@ pub fn install(write_rc: bool) -> Result<()> {
     println!("shim       {} -> {}", shim.display(), exe.display());
     println!("real       {}", real.display());
     // pi is optional: shim it only where it is installed.
-    let real_pi = find_real_pi(cfg.real_pi.as_deref());
+    let real_pi = find_real_pi(cfg.real_pi.as_deref(), Wait::No);
     if let Some(real_pi) = &real_pi {
         let pi_shim = dir.join("pi");
         let _ = std::fs::remove_file(&pi_shim);

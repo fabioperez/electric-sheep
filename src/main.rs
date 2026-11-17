@@ -15,6 +15,7 @@ mod hook;
 mod leader;
 mod migrate;
 mod pi;
+mod retry;
 mod session;
 mod state;
 
@@ -41,10 +42,10 @@ usage:
 
 fn shim(args: Vec<String>) -> anyhow::Result<i32> {
     let cfg = state::Config::load();
-    let real = args::find_real_claude(cfg.real_claude.as_deref())
+    let real = args::find_real_claude(cfg.real_claude.as_deref(), args::Wait::ForUpdate)
         .ok_or_else(|| anyhow::anyhow!("claude-hibernate: real `claude` not found (set real_claude in {})", state::config_path().display()))?;
     if !args::wants_wrapping(&args) {
-        let err = std::process::Command::new(&real).arg0("claude").args(&args).exec();
+        let err = retry::exec(std::process::Command::new(&real).arg0("claude").args(&args));
         anyhow::bail!("exec {}: {err}", real.display());
     }
     session::Session::new(session::Agent::Claude, real, args)?.run()
@@ -52,10 +53,10 @@ fn shim(args: Vec<String>) -> anyhow::Result<i32> {
 
 fn pi_shim(args: Vec<String>) -> anyhow::Result<i32> {
     let cfg = state::Config::load();
-    let real = args::find_real_pi(cfg.real_pi.as_deref())
+    let real = args::find_real_pi(cfg.real_pi.as_deref(), args::Wait::ForUpdate)
         .ok_or_else(|| anyhow::anyhow!("claude-hibernate: real `pi` not found (set real_pi in {})", state::config_path().display()))?;
     if !pi::wants_wrapping(&args) {
-        let err = std::process::Command::new(&real).arg0("pi").args(&args).exec();
+        let err = retry::exec(std::process::Command::new(&real).arg0("pi").args(&args));
         anyhow::bail!("exec {}: {err}", real.display());
     }
     session::Session::new(session::Agent::Pi, real, args)?.run()

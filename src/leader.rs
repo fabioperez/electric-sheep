@@ -38,7 +38,7 @@ pub fn run(real: &str, args: &[String]) -> i32 {
             Ok(())
         });
     }
-    let child = match cmd.spawn() {
+    let child = match crate::retry::spawn(&mut cmd) {
         Ok(c) => Pid::from_raw(c.id() as i32),
         Err(e) => {
             eprintln!("claude-hibernate: starting {real}: {e}");

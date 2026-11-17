@@ -374,7 +374,7 @@ fn move_later(pane: &str) -> Result<()> {
             Ok(())
         });
     }
-    cmd.spawn().context("starting the helper")?;
+    crate::retry::spawn_now(&mut cmd).context("starting the helper")?;
     Ok(())
 }
 
