@@ -17,6 +17,7 @@ use serde::Deserialize;
 /// Matches herdr's engine version for the regions implemented here.
 const ENGINE_VERSION: u32 = 3;
 const BUNDLED_CLAUDE: &str = include_str!("../manifests/claude.toml");
+const BUNDLED_CODEX: &str = include_str!("../manifests/codex.toml");
 const CATALOG_BASE: &str = "https://herdr.dev/agent-detection";
 const REFRESH_EVERY: Duration = Duration::from_secs(24 * 3600);
 
@@ -160,11 +161,11 @@ impl Detector {
     }
 }
 
-fn cache_path() -> PathBuf {
+fn cache_path(agent: &str) -> PathBuf {
     std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"))
-        .join("claude-hibernate/agent-detection/claude.toml")
+        .join(format!("electric-sheep/agent-detection/{agent}.toml"))
 }
 
 fn version_key(v: &str) -> Vec<u64> {
@@ -175,23 +176,40 @@ fn version_key(v: &str) -> Vec<u64> {
 /// bundled copy, otherwise the bundled one.
 pub fn claude() -> &'static Detector {
     static D: OnceLock<Detector> = OnceLock::new();
-    D.get_or_init(|| {
-        let bundled = Detector::parse(BUNDLED_CLAUDE).expect("bundled manifest is valid");
-        std::fs::read_to_string(cache_path())
-            .ok()
-            .and_then(|s| Detector::parse(&s).ok())
-            .filter(|cached| version_key(&cached.version) > version_key(&bundled.version))
-            .unwrap_or(bundled)
-    })
+    D.get_or_init(|| newest("claude", BUNDLED_CLAUDE))
+}
+
+/// The same for Codex's screens.
+pub fn codex() -> &'static Detector {
+    static D: OnceLock<Detector> = OnceLock::new();
+    D.get_or_init(|| newest("codex", BUNDLED_CODEX))
+}
+
+fn newest(agent: &str, bundled: &str) -> Detector {
+    let bundled = Detector::parse(bundled).expect("bundled manifest is valid");
+    std::fs::read_to_string(cache_path(agent))
+        .ok()
+        .and_then(|s| Detector::parse(&s).ok())
+        .filter(|cached| version_key(&cached.version) > version_key(&bundled.version))
+        .unwrap_or(bundled)
+}
+
+/// Codex's composer is on screen, ready for a prompt: its footer hint is
+/// there. A dialog's highlighted choice starts with the same `›` as the
+/// composer, so the marker alone would not tell them apart, and keys held
+/// for the prompt must never be typed into a dialog.
+pub fn codex_composer_visible(screen: &str) -> bool {
+    let bottom: Vec<&str> = screen.lines().rev().filter(|l| !l.trim().is_empty()).take(4).collect();
+    bottom.iter().any(|l| l.contains("? for shortcuts")) && screen.lines().any(codex_prompt_line)
 }
 
 /// Download the published manifest at most once a day, in the background.
 /// Takes effect for sessions started afterwards.
-pub fn refresh_in_background() {
-    if std::env::var("CLAUDE_HIBERNATE_NO_MANIFEST_UPDATE").as_deref() == Ok("1") {
+pub fn refresh_in_background(agent: &'static str) {
+    if std::env::var("ELECTRIC_SHEEP_NO_MANIFEST_UPDATE").as_deref() == Ok("1") {
         return;
     }
-    let path = cache_path();
+    let path = cache_path(agent);
     let fresh = std::fs::metadata(&path)
         .and_then(|m| m.modified())
         .ok()
@@ -202,7 +220,7 @@ pub fn refresh_in_background() {
     }
     std::thread::spawn(move || {
         let Ok(out) = std::process::Command::new("curl")
-            .args(["-fsSL", "--max-time", "10", "--max-filesize", "262144", &format!("{CATALOG_BASE}/claude.toml")])
+            .args(["-fsSL", "--max-time", "10", "--max-filesize", "262144", &format!("{CATALOG_BASE}/{agent}.toml")])
             .stderr(std::process::Stdio::null())
             .output()
         else {
@@ -378,6 +396,18 @@ fn after_last_horizontal_rule(content: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_screens() {
+        let d = Detector::parse(BUNDLED_CODEX).unwrap();
+        let idle = "• baa\n  Worked for 1s • 10:10\n› Ask Codex to do anything\n  GPT default · /work/repo · Reply with baa\n  ← for agents · ? for shortcuts";
+        assert_eq!(d.detect(idle, "Reply with baa | repo").state, State::Idle);
+        assert_eq!(d.detect(idle, "⠋ Reply with baa | repo").state, State::Working);
+        assert!(codex_composer_visible(idle));
+        // A dialog's highlighted choice looks like the composer's marker.
+        let dialog = "  Hooks need review\n  3 hooks are new or changed.\n› 1. Review hooks\n  2. Trust all and continue\n  enter confirm · esc skip";
+        assert!(!codex_composer_visible(dialog));
+    }
 
     fn bundled() -> Detector {
         Detector::parse(BUNDLED_CLAUDE).unwrap()

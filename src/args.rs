@@ -49,6 +49,12 @@ pub fn wants_wrapping(args: &[String]) -> bool {
         && !args.iter().any(|a| NON_INTERACTIVE.contains(&a.split_once('=').map_or(a.as_str(), |(n, _)| n)))
 }
 
+/// Started with `--remote-control`: the session is meant to stay reachable
+/// from claude.ai and the phone.
+pub fn has_remote_control(args: &[String]) -> bool {
+    args.iter().take_while(|a| *a != "--").any(|a| a == "--remote-control" || a.starts_with("--remote-control="))
+}
+
 /// A user-supplied --settings would compete with the one we inject.
 pub fn has_own_settings(args: &[String]) -> bool {
     args.iter().any(|a| a == "--settings" || a.starts_with("--settings="))
@@ -150,6 +156,17 @@ pub fn find_real_pi(configured: Option<&str>, wait: Wait) -> Option<PathBuf> {
     )
 }
 
+/// The real codex, found the same way.
+pub fn find_real_codex(configured: Option<&str>, wait: Wait) -> Option<PathBuf> {
+    find_real(
+        wait,
+        "codex",
+        configured,
+        &[".local/bin/codex", ".npm-global/bin/codex", ".bun/bin/codex"],
+        &["/opt/homebrew/bin/codex", "/usr/local/bin/codex", "/usr/bin/codex"],
+    )
+}
+
 /// Whether a lookup waits out a self-update in progress (see retry.rs).
 #[derive(Clone, Copy)]
 pub enum Wait {
@@ -166,9 +183,21 @@ fn find_real(wait: Wait, name: &str, configured: Option<&str>, home_rel: &[&str]
     }
 }
 
+/// A wrapper binary, by its file name: this one's, or the name it had
+/// before it was renamed.
+fn is_wrapper_binary(resolved: &Path) -> bool {
+    resolved.file_name().and_then(|n| n.to_str()).is_some_and(|n| n == env!("CARGO_PKG_NAME") || n == "claude-hibernate")
+}
+
 fn find_real_once(name: &str, configured: Option<&str>, home_rel: &[&str], absolute: &[&str]) -> Option<PathBuf> {
     let me = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
-    let not_me = |p: &Path| is_executable(p) && p.canonicalize().ok() != me;
+    // Not this binary, and not another copy of it either (a second build, or
+    // one installed under its former name): a shim pointing at one would run
+    // the agent under a wrapper inside this wrapper.
+    let not_me = |p: &Path| {
+        let real = p.canonicalize().ok();
+        is_executable(p) && real != me && !real.as_deref().is_some_and(is_wrapper_binary)
+    };
     if let Some(c) = configured.map(PathBuf::from).filter(|p| not_me(p)) {
         return Some(c);
     }
@@ -204,6 +233,22 @@ mod tests {
             v(&["--add-dir", "a", "b", "--permission-mode", "plan"])
         );
         assert_eq!(resume_args(&v(&["--verbose", "--", "-starts with dash"])), v(&["--verbose"]));
+    }
+
+    #[test]
+    fn knows_a_wrapper_binary_by_name() {
+        assert!(is_wrapper_binary(Path::new("/home/x/.cargo/bin/electric-sheep")));
+        assert!(is_wrapper_binary(Path::new("/opt/claude-hibernate")));
+        assert!(!is_wrapper_binary(Path::new("/home/x/.local/share/claude/versions/2.1.333")));
+        assert!(!is_wrapper_binary(Path::new("/usr/local/bin/claude")));
+    }
+
+    #[test]
+    fn sees_the_remote_control_flag() {
+        assert!(has_remote_control(&v(&["--model", "opus", "--remote-control"])));
+        assert!(has_remote_control(&v(&["--remote-control=laptop"])));
+        assert!(!has_remote_control(&v(&["--remote-control-session-name-prefix", "x"])));
+        assert!(!has_remote_control(&v(&["--", "--remote-control"])));
     }
 
     #[test]
