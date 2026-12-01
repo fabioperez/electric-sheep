@@ -89,11 +89,11 @@ fn asleep(args: Vec<String>) -> anyhow::Result<i32> {
     });
     let cfg = state::Config::load();
     // Whose conversation: said, or as the journal has it.
-    let codex = option("--agent").as_deref().or(past["agent"].as_str()) == Some("codex");
-    let (agent, real) = if codex {
-        (session::Agent::Codex, args::find_real_codex(cfg.real_codex.as_deref(), args::Wait::No))
-    } else {
-        (session::Agent::Claude, args::find_real_claude(cfg.real_claude.as_deref(), args::Wait::No))
+    let whose = option("--agent").or_else(|| past["agent"].as_str().map(String::from));
+    let (agent, real, flags) = match whose.as_deref() {
+        Some("codex") => (session::Agent::Codex, args::find_real_codex(cfg.real_codex.as_deref(), args::Wait::No), codex::own_server(flags)),
+        Some("claude") | None => (session::Agent::Claude, args::find_real_claude(cfg.real_claude.as_deref(), args::Wait::No), flags),
+        Some(other) => anyhow::bail!("asleep: no way to start a {other} session asleep (claude and codex only)"),
     };
     let real = real.ok_or_else(|| anyhow::anyhow!("real `{}` not found (see {})", agent.name(), state::config_path().display()))?;
     let title = option("--title").or_else(|| past["title"].as_str().map(String::from));
@@ -120,7 +120,7 @@ fn codex_shim(args: Vec<String>) -> anyhow::Result<i32> {
         let err = retry::exec(std::process::Command::new(&real).arg0("codex").args(&args));
         anyhow::bail!("exec {}: {err}", real.display());
     }
-    session::Session::new(session::Agent::Codex, real, args)?.run()
+    session::Session::new(session::Agent::Codex, real, codex::own_server(args))?.run()
 }
 
 fn main() {
@@ -164,7 +164,8 @@ fn main() {
             "install" => cli::install(tail.iter().any(|a| a == "--write-rc")).map(|_| 0),
             "uninstall" => cli::uninstall().map(|_| 0),
             "config" if tail.first().is_some_and(|a| a == "set") && tail.len() == 3 => cli::set_config(&tail[1], &tail[2]).map(|_| 0),
-            "config" => cli::show_config().map(|_| 0),
+            "config" if tail.is_empty() => cli::show_config().map(|_| 0),
+            "config" => Err(anyhow::anyhow!("usage: electric-sheep config  |  electric-sheep config set <key> <value>")),
             "-V" | "--version" | "version" => {
                 println!("electric-sheep {}", env!("CARGO_PKG_VERSION"));
                 Ok(0)

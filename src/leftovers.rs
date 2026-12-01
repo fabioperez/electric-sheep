@@ -89,17 +89,34 @@ pub fn sweep_later(exe: &str, wrapper: u32, session_id: Option<&str>, seen: &[Se
             Ok(())
         });
     }
-    crate::retry::spawn_now(&mut cmd).ok()
+    let child = crate::retry::spawn_now(&mut cmd).ok();
+    if child.is_none() {
+        let _ = std::fs::remove_file(&path);
+    }
+    child
+}
+
+/// The `cleanup_keep` patterns, compiled. All of them or none: with one
+/// that is not a regex left out, the process it was written to spare would
+/// be stopped.
+pub fn patterns(keep: &[String]) -> Result<Vec<Regex>, String> {
+    keep.iter()
+        .map(|k| Regex::new(k).map_err(|_| format!("cleanup_keep: `{k}` is not a regex")))
+        .collect()
 }
 
 /// `electric-sheep __sweep <file>`.
 pub fn run(path: &Path) -> i32 {
-    let job: Job = match std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()) {
-        Some(j) => j,
-        None => return 1,
-    };
+    let job = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str::<Job>(&s).ok());
     let _ = std::fs::remove_file(path);
-    let keep: Vec<Regex> = job.keep.iter().filter_map(|k| Regex::new(k).ok()).collect();
+    let Some(job) = job else { return 1 };
+    let keep = match patterns(&job.keep) {
+        Ok(keep) => keep,
+        Err(why) => {
+            crate::state::journal("leftovers", serde_json::json!({ "pid": job.wrapper, "session": job.session_id, "skipped": why }));
+            return 1;
+        }
+    };
     std::thread::sleep(SETTLE);
     let asked: Vec<Seen> = survivors(&job.seen, &memory::table(), &keep).into_iter().cloned().collect();
     if asked.is_empty() {
@@ -128,6 +145,13 @@ pub fn run(path: &Path) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keep_patterns_compile_all_or_none() {
+        assert_eq!(patterns(&["claude-mem".into(), "^uv run".into()]).map(|p| p.len()), Ok(2));
+        let bad = patterns(&["claude-mem".into(), "my(server".into()]);
+        assert!(bad.is_err_and(|e| e.contains("my(server")));
+    }
 
     fn proc_(pid: u32, ppid: u32, started: &str, args: &str) -> Proc {
         Proc { pid, ppid, rss_kb: 1, started: started.into(), args: args.into() }

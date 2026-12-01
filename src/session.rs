@@ -362,6 +362,8 @@ impl Session {
         let exe = std::env::current_exe()?.canonicalize()?.to_string_lossy().into_owned();
         let me = std::process::id();
         let cwd = std::env::current_dir().unwrap_or_default();
+        // A hold left by a wrapper that was killed, whose pid this one got.
+        Hold::clear(me);
         Ok(Self {
             track_timers: agent == Agent::Claude && !args::has_own_settings(&args),
             agent,
@@ -601,7 +603,15 @@ impl Session {
     /// made since it last changed is shown at once.
     fn summarize(&mut self, session_id: &str) {
         self.remember_where_it_stood(session_id);
-        if !self.cfg.summary {
+        // Claude writes the summary, so a Codex conversation would leave for
+        // another company's model: only when asked for (`summary_codex`).
+        // And not while the machine is short on memory: every session going
+        // to sleep at once would each start a claude to summarize it.
+        let wanted = match self.agent {
+            Agent::Codex => self.cfg.summary && self.cfg.summary_codex,
+            _ => self.cfg.summary,
+        };
+        if !wanted || self.sleep_reason == "pressure" {
             self.summary = summary::Summary::default();
             return;
         }
@@ -660,7 +670,7 @@ impl Session {
     fn resume_flags(&self) -> Option<Vec<String>> {
         match self.agent {
             Agent::Claude => Some(args::for_resume(&self.args, self.resume_mode.as_deref(), &self.hooks().added_dirs)),
-            Agent::Codex => Some(codex::resume_args(&self.args)),
+            Agent::Codex => Some(codex::resume_args(&self.args, &self.cwd)),
             Agent::Pi => None,
         }
     }
@@ -920,10 +930,14 @@ impl Session {
         if self.agent == Agent::Pi && self.cfg.sleep_with_draft {
             self.draft = self.last_draft().or(self.draft.take());
         }
-        if let Some(d) = &self.draft {
-            log(&format!("asleep with a draft of {} chars", d.len()));
-            // The wrapper may not live to hand it back (a reboot, a kill).
-            draft::keep(&id, d, &self.status.cwd);
+        match &self.draft {
+            Some(d) => {
+                log(&format!("asleep with a draft of {} chars", d.len()));
+                // The wrapper may not live to hand it back (a reboot, a kill).
+                draft::keep(&id, d, &self.status.cwd);
+            }
+            // One kept from an earlier sleep would come back as this one's.
+            None => draft::forget(&id),
         }
         if self.agent == Agent::Codex {
             self.summarize(&id);
@@ -1284,15 +1298,14 @@ impl Session {
         self.status.save();
     }
 
-    /// Codex's composer holds text the person typed. An empty one shows a
-    /// dimmed hint ("Ask Codex to do anything"), which is not theirs. When
-    /// the composer cannot be found, assume it does.
-    fn codex_has_draft(&self) -> bool {
+    /// Whether Codex's composer holds text the person typed. An empty one
+    /// shows a dimmed hint ("Ask Codex to do anything"), which is not
+    /// theirs. None when the composer cannot be found on the screen.
+    fn codex_has_draft(&self) -> Option<bool> {
         let screen = self.parser.screen();
         let (rows, cols) = screen.size();
-        let composer = (0..rows.get()).rev().find(|r| screen.cell(*r, 0).is_some_and(|c| c.contents() == "›"));
-        let Some(row) = composer else { return true };
-        (2..cols.get()).filter_map(|col| screen.cell(row, col)).any(|c| !c.contents().trim().is_empty() && !c.dim())
+        let row = (0..rows.get()).rev().find(|r| screen.cell(*r, 0).is_some_and(|c| c.contents() == "›"))?;
+        Some((2..cols.get()).filter_map(|col| screen.cell(row, col)).any(|c| !c.contents().trim().is_empty() && !c.dim()))
     }
 
     /// Why a Codex session cannot sleep right now, if anything.
@@ -1311,10 +1324,22 @@ impl Session {
         if codex::turn_running(log) {
             return Some("codex says a turn is running".into());
         }
-        // Typed since the conversation last moved: unless the composer shows
-        // only its hint, a draft is waiting, and Codex has no way to hand
-        // one back after a resume.
-        if self.last_input_at > codex::written_at(log).unwrap_or(0.0) && self.codex_has_draft() {
+        // Commands it left running in background terminals (a dev server, a
+        // long test) end with it, and a resume does not start them again.
+        // Its own line on the screen says so; its processes are the second
+        // opinion, for when that line is off screen.
+        if codex::says_background(&self.screen_text())
+            || self.child.as_ref().and_then(|c| c.claude).is_some_and(|p| codex::has_background_terminals(p.as_raw() as u32))
+        {
+            return Some("background terminal".into());
+        }
+        // Text in the composer is a draft, and Codex has no way to hand one
+        // back after a resume. The log's time says nothing here: an answer
+        // arriving after the person typed moves it too. Only when the
+        // composer cannot be found does "typed since the conversation last
+        // moved" stand in for it.
+        let typed_since = self.last_input_at > codex::written_at(log).unwrap_or(0.0);
+        if self.codex_has_draft().unwrap_or(typed_since) {
             return Some("unsent text in the prompt".into());
         }
         None
@@ -1351,7 +1376,8 @@ impl Session {
     /// Why the session cannot sleep right now, if anything.
     fn held_by(&self) -> Option<String> {
         if !self.cfg.enabled {
-            return Some("disabled in config".into());
+            // A file that cannot be read turns sleeping off (Config::parse).
+            return Some(if self.cfg.error.is_some() { "config file has an error" } else { "disabled in config" }.into());
         }
         if self.cfg.excludes(&self.cwd) {
             return Some("excluded directory".into());
@@ -1689,10 +1715,16 @@ impl Session {
         self.stop_compacting();
         // Open in another terminal meanwhile: two claudes writing one
         // conversation would garble it. Stay asleep and say where it is.
-        if self.agent == Agent::Claude
-            && let Some(pid) = crate::state::session_open_interactively(&id)
-        {
-            self.notice = Some(format!("this conversation is open in another terminal (claude, pid {pid}); close it there to wake it here"));
+        let elsewhere = match self.agent {
+            Agent::Claude => crate::state::session_open_interactively(&id),
+            Agent::Codex => codex::log_of(&id).and_then(|log| codex::opened_by(&log)),
+            Agent::Pi => None,
+        };
+        if let Some(pid) = elsewhere {
+            self.notice = Some(format!(
+                "this conversation is open in another terminal ({}, pid {pid}); close it there to wake it here",
+                self.agent.name()
+            ));
             self.draw_sleep_screen();
             return;
         }
@@ -1722,7 +1754,7 @@ impl Session {
             Agent::Codex => {
                 // `codex resume` takes the options `codex` does.
                 let mut argv = vec!["resume".to_string()];
-                argv.extend(codex::resume_args(&self.args));
+                argv.extend(codex::resume_args(&self.args, &self.cwd));
                 argv.push(id);
                 self.codex_log = None;
                 (argv, self.codex_cwd.clone())

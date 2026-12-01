@@ -44,20 +44,30 @@ Changes on top of [novarii/claude-hibernate](https://github.com/novarii/claude-h
 
 - **Sleeps early when memory is short.** A session whose whole process tree
   holds more than `rss_cap_mb`, or any idle session while the machine is under
-  memory pressure (`pressure_level`, `swap_free_mb`), sleeps after
-  `pressure_idle_minutes` instead of `idle_minutes`. `0` turns a check off.
+  memory pressure (`pressure_level`), sleeps after `pressure_idle_minutes`
+  instead of `idle_minutes`. `0` turns a check off. macOS reports the pressure
+  level itself; on Linux it is read off the share of memory still available.
+  Free swap is not used unless you set `swap_free_mb`: macOS adds swap as it
+  goes, so little free swap is its normal state.
   Memory figures count the whole tree (MCP servers, tool shells), not Claude alone.
 - **Stops what Claude left running.** Processes that were below Claude and
   outlive it (an MCP server's browser, a stray sub-agent) are asked to exit and
   then killed, after a sleep and after a normal exit. Only processes seen in
   that Claude's own tree are touched, each known by pid and start time.
   `cleanup_leftovers = false` turns it off; `cleanup_keep` spares command lines
-  matching a regex.
+  matching a regex. If one of those is not a regex, nothing is cleaned up
+  until it is fixed.
 - **Drafts survive the wrapper.** A sleeping session's unsent draft is also kept
   in `~/.local/state/electric-sheep/drafts/` until it is back in the prompt.
-- **A summary on the sleep screen.** When a Claude session falls asleep, a small
-  model (`summary_model`, through `claude -p`) says what it was about, what was
-  done last and what is open. `summary = false` turns it off.
+- **A summary on the sleep screen.** When a Claude session falls asleep, Claude
+  (`claude -p` with `summary_model`, `claude-sonnet-5-5` unless set) says what
+  it was about, what was done last and what is open. The end of the
+  conversation, tool output included (up to 60,000 characters), is what it is
+  sent, on your own Claude account. `summary = false` turns it off. Codex
+  conversations are not summarized unless you set `summary_codex = true`,
+  since that sends an OpenAI conversation to Anthropic; without it the sleep
+  screen shows the last exchange. No summary is started while the machine is
+  short on memory.
 - **A journal.** Every sleep (with its reason and resume command), wake, refused
   sleep and cleanup is appended to `~/.local/state/electric-sheep/journal.jsonl`.
 - **Holds.** `electric-sheep hold <session...> [--ttl SECS] [--reason TEXT]`
@@ -67,6 +77,10 @@ Changes on top of [novarii/claude-hibernate](https://github.com/novarii/claude-h
   with Claude not running: a session that was asleep before a reboot comes back
   asleep instead of being resumed.
 - **`electric-sheep config set <key> <value>`**, and `idle_minutes` defaults to 60.
+- **A config file with an error turns things off, not back on.** Nothing
+  sleeps, is cleaned up, summarized or compacted until it is fixed, instead of
+  everything going back to the defaults (which would undo an `exclude_dirs` or
+  a `summary = false`). `status` and `config` say what is wrong.
 - **Herdr app (`hc`).** The wrapper labels its terminal with Claude's pid and
   session (`claude.pid`, `claude.session`) and, while asleep, with the
   `agent-sleep*` labels the app's Sleeping list reads.
@@ -74,7 +88,9 @@ Changes on top of [novarii/claude-hibernate](https://github.com/novarii/claude-h
 - **Ctrl+C on the sleep screen** gives the shell back instead of waking: the
   session is closed there, and the command to open it again is printed.
 - **Never open twice.** A sleeping session whose conversation was opened in
-  another terminal meanwhile stays asleep and says where it is open.
+  another terminal meanwhile stays asleep and says where it is open. For
+  Claude that is read from its session registry, for Codex from which process
+  has the session's log open. Not checked for pi.
 - **Claude's own word as a second check.** A session whose registry entry
   (`~/.claude/sessions/<pid>.json`) says anything but `idle` stays awake, even
   when the screen looks idle.
@@ -83,13 +99,22 @@ Changes on top of [novarii/claude-hibernate](https://github.com/novarii/claude-h
   said and Claude's answer.
 - `sleep` reports how much memory the sessions it put to sleep held.
 - **Codex.** `codex` sessions hibernate too (`electric-sheep install` adds a
-  `codex` shim where Codex is installed). Codex has no hooks to load, so the
-  wrapper reads its screen (herdr's Codex rules) and its session log
+  `codex` shim where Codex is installed). Codex's hooks only run once you have
+  trusted them, so the wrapper does not use any: it reads the screen (herdr's
+  Codex rules) and the session log
   (`~/.codex/sessions/…/rollout-…-<id>.jsonl`): the id, the folder, and
   whether a turn is running. It wakes with `codex resume <flags> <id>` in that
-  folder. Not possible for Codex: putting an unsent draft back (a draft keeps
-  the session awake instead), and carrying over an approval mode changed
-  inside the session.
+  folder.
+  - **It runs Codex with `--no-daemon`.** By default Codex hands the
+    conversation to a background server shared by every Codex window, which
+    outlives them: putting a window to sleep would free next to nothing. Under
+    the wrapper each Codex runs its own. To keep the shared server, start the
+    real `codex` by its path; that session is then not wrapped.
+  - **Background terminals keep it awake.** A command Codex left running (a dev
+    server, a long test) would end with it.
+  - Not possible for Codex: putting an unsent draft back (a draft keeps the
+    session awake instead), and carrying over an approval mode changed inside
+    the session.
 - **Anything typed into a sleeping terminal wakes it, including a message
   another agent sends there** (Herdr's `hc send`, a sub-agent's note to its
   parent). That is on purpose: the message is delivered as the first prompt.
@@ -114,9 +139,9 @@ that session moves too, once its turn ends.
 
 A session only sleeps when nothing can be lost. It stays awake while:
 
-- you've used it in the last 30 minutes
+- you've used it in the last hour (`idle_minutes`), or the last 5 minutes when memory is short
 - a dialog or permission prompt is open, or you're mid-keystroke
-- Claude is working, or a background shell, Monitor, or subagent is running
+- Claude is working, or a background shell, Monitor, or subagent is running (for Codex: a turn or a background terminal)
 - a `/loop` or scheduled cron job is pending
 - Remote Control is on, so the session stays reachable from claude.ai and your phone
 
@@ -154,11 +179,31 @@ electric-sheep uninstall
 `~/.config/electric-sheep/config.toml` (changes apply to running sessions):
 
 ```toml
-idle_minutes = 30
+idle_minutes = 60
 exclude_dirs = ["~/work/always-on"]
 compact_while_asleep = true   # see below
 sleep_with_draft = true       # false: unsent text keeps a session awake
+
+# Sleep sooner when memory is short. 0 turns a check off.
+pressure_idle_minutes = 5     # the shorter wait
+rss_cap_mb = 1500             # a session whose processes hold more than this
+pressure_level = 4            # machine-wide: 2 warn, 4 critical
+swap_free_mb = 0              # less free swap than this; off unless set
+
+# After the agent exits, stop what it started and left running.
+cleanup_leftovers = true
+cleanup_keep = ["claude-mem", "chroma"]   # regexes on a command line: spared
+
+# A summary on the sleep screen, written by `claude -p`.
+summary = true
+summary_model = "claude-sonnet-5-5"
+summary_codex = false         # true: Codex conversations are sent to Claude too
 ```
+
+`electric-sheep config` shows every key with its value, and
+`electric-sheep config set <key> <value>` changes one, leaving the rest of the
+file as you wrote it. A list is given as `a, b`, or as TOML
+(`'["a{1,3}", "b"]'`) when an item has a comma of its own.
 
 ### Unsent drafts
 

@@ -105,7 +105,17 @@ fn status_table() -> String {
         mb(used),
         mb(freed)
     );
+    if let Some(note) = config_note(&Config::load()) {
+        let _ = writeln!(out, "\n{note}");
+    }
     out
+}
+
+/// What a config file that could not be used means for the sessions.
+fn config_note(cfg: &Config) -> Option<String> {
+    let e = cfg.error.as_deref()?;
+    let effect = if cfg.enabled { "nothing a session leaves running is cleaned up" } else { "nothing sleeps or is cleaned up" };
+    Some(format!("{} has an error, so {effect} until it is fixed: {e}", config_path().display()))
 }
 
 fn term_cols() -> usize {
@@ -163,7 +173,7 @@ fn targets(sel: &[String]) -> Result<Vec<Status>> {
         return Ok(all);
     }
     // `--current` is the herdr pane this runs in (or the focused one, for plugin actions).
-    let current = std::env::var("HERDR_PANE_ID").ok();
+    let current = std::env::var("HERDR_PANE_ID").or_else(|_| std::env::var("HC_TERMINAL_ID")).ok();
     let sel: Vec<String> = sel
         .iter()
         .map(|q| if q == "--current" { current.clone().unwrap_or_default() } else { q.clone() })
@@ -277,6 +287,13 @@ fn config_with(text: &str, key: &str, value: &str) -> Result<String> {
         Some(toml::Value::Boolean(_)) => toml::Value::Boolean(value.parse().with_context(|| format!("{key} takes true or false"))?),
         Some(toml::Value::Float(_)) => toml::Value::Float(value.parse().with_context(|| format!("{key} takes a number"))?),
         Some(toml::Value::Integer(_)) => toml::Value::Integer(value.parse().with_context(|| format!("{key} takes a whole number"))?),
+        // A list: `a, b`, or as TOML (`["a{1,3}", "b"]`) when an item has a
+        // comma of its own.
+        Some(toml::Value::Array(_)) if value.trim_start().starts_with('[') => toml::from_str::<toml::Table>(&format!("v = {value}"))
+            .ok()
+            .and_then(|mut t| t.remove("v"))
+            .filter(|v| v.as_array().is_some_and(|a| a.iter().all(toml::Value::is_str)))
+            .with_context(|| format!("{key} takes a list of strings, like [\"a\", \"b\"]"))?,
         Some(toml::Value::Array(_)) => toml::Value::Array(
             value.split(',').map(str::trim).filter(|v| !v.is_empty()).map(|v| toml::Value::String(v.into())).collect(),
         ),
@@ -285,9 +302,25 @@ fn config_with(text: &str, key: &str, value: &str) -> Result<String> {
         None if matches!(key, "real_claude" | "real_pi" | "real_codex") => toml::Value::String(value.into()),
         None => bail!("unknown config key {key}"),
     };
-    table.insert(key.into(), new);
-    let out = toml::to_string_pretty(&table)?;
-    toml::from_str::<Config>(&out).with_context(|| format!("{value} does not fit {key}"))?;
+    // The key's own line is rewritten (or one added), so comments and the
+    // order of the file stay. Where that does not give the value (it was
+    // written over several lines), the whole file is written anew.
+    let line = format!("{key} = {new}");
+    let mut lines: Vec<&str> = text.lines().collect();
+    let own = |l: &&str| l.trim_start().strip_prefix(key).is_some_and(|rest| rest.trim_start().starts_with('='));
+    match lines.iter().position(own) {
+        Some(at) => lines[at] = &line,
+        None => lines.push(&line),
+    }
+    let kept = lines.join("\n") + "\n";
+    let out = if toml::from_str::<toml::Table>(&kept).is_ok_and(|t| t.get(key) == Some(&new)) {
+        kept
+    } else {
+        table.insert(key.into(), new);
+        toml::to_string_pretty(&table)?
+    };
+    let cfg = toml::from_str::<Config>(&out).with_context(|| format!("{value} does not fit {key}"))?;
+    crate::leftovers::patterns(&cfg.cleanup_keep).map_err(anyhow::Error::msg)?;
     Ok(out)
 }
 
@@ -298,6 +331,9 @@ pub fn set_config(key: &str, value: &str) -> Result<()> {
     let out = config_with(&text, key, value)?;
     std::fs::create_dir_all(path.parent().unwrap())?;
     crate::state::write_atomic(&path, out.as_bytes());
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(out.as_str()) {
+        bail!("could not write {}", path.display());
+    }
     println!("{key} = {value}  ({})", path.display());
     Ok(())
 }
@@ -391,6 +427,8 @@ fn report_running() {
 /// carries our hook in its `--settings`, or runs under our PTY leader; a
 /// sleeping wrapper has no claude at all and is known by its status file.
 pub fn unwrapped_claudes() -> Vec<u32> {
+    // Under this wrapper, or one installed under the name it had before.
+    let is_wrapper = |args: &str| args.contains("electric-sheep") || args.contains("claude-hibernate");
     let Ok(out) = std::process::Command::new("ps").args(["-A", "-o", "pid=,ppid=,tty=,args="]).output() else {
         return vec![];
     };
@@ -413,8 +451,8 @@ pub fn unwrapped_claudes() -> Vec<u32> {
             argv0.rsplit('/').next() == Some("claude")
                 && !matches!(tty, "?" | "??" | "-") // headless: claude -p from scripts
                 && !args.split_whitespace().any(|a| a == "-p" || a == "--print")
-                && !args.contains("electric-sheep")
-                && !args_of(ppid).contains("electric-sheep")
+                && !is_wrapper(args)
+                && !is_wrapper(args_of(ppid))
                 && !wrappers.contains(&pid)
                 && !procs.iter().any(|c| c.1 == pid && c.3.contains("__pty-leader"))
         })
@@ -450,7 +488,11 @@ pub fn uninstall() -> Result<()> {
 pub fn show_config() -> Result<()> {
     let path = config_path();
     println!("# {}{}", path.display(), if path.exists() { "" } else { " (not created; defaults)" });
-    print!("{}", toml::to_string_pretty(&Config::load())?);
+    let cfg = Config::load();
+    if let Some(note) = config_note(&cfg) {
+        println!("# {note}");
+    }
+    print!("{}", toml::to_string_pretty(&cfg)?);
     Ok(())
 }
 
@@ -470,11 +512,32 @@ mod tests {
         assert_eq!(cfg.rss_cap_mb, 800);
         let cfg: Config = toml::from_str(&config_with("", "cleanup_keep", "claude-mem, redis").unwrap()).unwrap();
         assert_eq!(cfg.cleanup_keep, vec!["claude-mem", "redis"]);
+        // An item with a comma of its own, as TOML.
+        let cfg: Config = toml::from_str(&config_with("", "cleanup_keep", r#"["a{1,3}", "redis"]"#).unwrap()).unwrap();
+        assert_eq!(cfg.cleanup_keep, vec!["a{1,3}", "redis"]);
+        assert!(config_with("", "cleanup_keep", "[1, 2]").is_err());
+        // A pattern that is not a regex would spare nothing: refused.
+        assert!(config_with("", "cleanup_keep", "my(server").is_err());
         let cfg: Config = toml::from_str(&config_with("", "real_claude", "/opt/claude").unwrap()).unwrap();
         assert_eq!(cfg.real_claude.as_deref(), Some("/opt/claude"));
         assert!(config_with("", "idle_minutes", "soon").is_err());
         assert!(config_with("", "rss_cap_mb", "-5").is_err());
         assert!(config_with("", "no_such_key", "1").is_err());
+    }
+
+    #[test]
+    fn setting_a_key_keeps_the_rest_of_the_file_as_written() {
+        let file = "# my settings\nidle_minutes = 30.0 # half an hour\n\n# never these\nexclude_dirs = [\"~/work\"]\n";
+        let out = config_with(file, "idle_minutes", "90").unwrap();
+        assert_eq!(out, "# my settings\nidle_minutes = 90.0\n\n# never these\nexclude_dirs = [\"~/work\"]\n");
+        // A key not in the file yet goes at the end.
+        let out = config_with(file, "summary_codex", "true").unwrap();
+        assert!(out.starts_with(file) && out.ends_with("summary_codex = true\n"));
+        // A value written over several lines: the file is written anew, and right.
+        let out = config_with("cleanup_keep = [\n  \"a\",\n  \"b\",\n]\nenabled = false\n", "cleanup_keep", "redis").unwrap();
+        let cfg: Config = toml::from_str(&out).unwrap();
+        assert_eq!(cfg.cleanup_keep, vec!["redis"]);
+        assert!(!cfg.enabled);
     }
 
     #[test]

@@ -1,11 +1,17 @@
 //! A short summary of a sleeping conversation, for its sleep screen.
 //!
 //! Coming back to a session hours later, the title alone rarely says where
-//! things stood. When a Claude session falls asleep, a detached
-//! `electric-sheep __summarize <id> <real claude>` reads the end of its
-//! transcript and asks a small model (`claude -p`, no tools, no settings, not
-//! saved as a session) what it was about, what was done last and what is
-//! open. The sleep screen shows the answer once it is there.
+//! things stood. When a session falls asleep, a detached
+//! `electric-sheep __summarize <id> <real claude> <agent>` reads the end of
+//! its transcript and asks Claude (`claude -p` with `summary_model`, no
+//! tools, no settings, not saved as a session) what it was about, what was
+//! done last and what is open. The sleep screen shows the answer once it is
+//! there.
+//!
+//! What is sent is the end of the conversation, tool output included, up to
+//! `MAX_CHARS`. For a Claude session that goes where the conversation
+//! already is. For a Codex session it would go to another company, so those
+//! are summarized only with `summary_codex = true` (session.rs decides).
 //!
 //! Files in `<state dir>/summaries/`:
 //!   <id>.pending  while it runs (stale after five minutes)

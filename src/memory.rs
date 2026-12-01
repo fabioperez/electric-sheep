@@ -24,7 +24,8 @@ pub struct Proc {
 /// Every process, from one `ps`. Empty when `ps` cannot run.
 pub fn table() -> Vec<Proc> {
     Command::new("ps")
-        .args(["-A", "-o", "pid=,ppid=,rss=,lstart=,args="])
+        // -ww: never cut a command line short, whatever the width.
+        .args(["-A", "-ww", "-o", "pid=,ppid=,rss=,lstart=,args="])
         .env("LC_ALL", "C")
         .output()
         .map(|o| parse(&String::from_utf8_lossy(&o.stdout)))
@@ -93,13 +94,27 @@ pub fn parse_swapusage(s: &str) -> (Option<f64>, Option<f64>) {
     (field("total"), field("free"))
 }
 
+fn meminfo_mb(s: &str, name: &str) -> Option<f64> {
+    let line = s.lines().find(|l| l.starts_with(name))?;
+    line.split_whitespace().nth(1)?.parse::<f64>().ok().map(|kb| kb / 1024.0)
+}
+
 /// `/proc/meminfo`: `SwapTotal:  8388604 kB`.
 pub fn parse_meminfo(s: &str) -> (Option<f64>, Option<f64>) {
-    let field = |name: &str| {
-        let line = s.lines().find(|l| l.starts_with(name))?;
-        line.split_whitespace().nth(1)?.parse::<f64>().ok().map(|kb| kb / 1024.0)
-    };
-    (field("SwapTotal:"), field("SwapFree:"))
+    (meminfo_mb(s, "SwapTotal:"), meminfo_mb(s, "SwapFree:"))
+}
+
+/// Linux has no pressure level of its own to read without privileges on
+/// every kernel, so one is read off `MemAvailable`, the kernel's estimate
+/// of what can still be handed out without swapping: under 15% of memory is
+/// 2 (warn), under 5% is 4 (critical), on macOS's scale.
+pub fn meminfo_level(s: &str) -> Option<u32> {
+    let (total, available) = (meminfo_mb(s, "MemTotal:")?, meminfo_mb(s, "MemAvailable:")?);
+    (total > 0.0).then(|| match available / total {
+        share if share < 0.05 => 4,
+        share if share < 0.15 => 2,
+        _ => 1,
+    })
 }
 
 pub fn pressure() -> Pressure {
@@ -111,8 +126,9 @@ pub fn pressure() -> Pressure {
             swap_total_mb: total,
         }
     } else {
-        let (total, free) = std::fs::read_to_string("/proc/meminfo").map(|s| parse_meminfo(&s)).unwrap_or_default();
-        Pressure { level: None, swap_free_mb: free, swap_total_mb: total }
+        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let (total, free) = parse_meminfo(&meminfo);
+        Pressure { level: meminfo_level(&meminfo), swap_free_mb: free, swap_total_mb: total }
     }
 }
 
@@ -187,6 +203,25 @@ garbage line
         assert_eq!((total, free), (Some(33792.0), Some(838.94)));
         let (total, free) = parse_meminfo("MemTotal: 100 kB\nSwapTotal:       2097152 kB\nSwapFree:        1048576 kB\n");
         assert_eq!((total, free), (Some(2048.0), Some(1024.0)));
+    }
+
+    #[test]
+    fn reads_a_pressure_level_off_available_memory() {
+        let meminfo = |available: u64| format!("MemTotal:       16000000 kB\nMemFree:          100000 kB\nMemAvailable:   {available} kB\n");
+        assert_eq!(meminfo_level(&meminfo(8_000_000)), Some(1));
+        assert_eq!(meminfo_level(&meminfo(2_000_000)), Some(2));
+        assert_eq!(meminfo_level(&meminfo(500_000)), Some(4));
+        assert_eq!(meminfo_level("MemTotal: 16000000 kB\n"), None); // a kernel without MemAvailable
+        assert_eq!(meminfo_level(""), None);
+    }
+
+    #[test]
+    fn free_swap_alone_is_not_a_shortage_unless_asked_for() {
+        // macOS at rest: 1.1 GB free of 37.9 GB of swap, pressure level 2.
+        let p = Pressure { level: Some(2), swap_free_mb: Some(1100.0), swap_total_mb: Some(37_900.0) };
+        assert_eq!(short(&Config::default(), 0, &Pressure { swap_free_mb: Some(100.0), ..p }), None);
+        let asked = Config { swap_free_mb: 512, ..Config::default() };
+        assert_eq!(short(&asked, 0, &Pressure { swap_free_mb: Some(100.0), ..p }), Some("pressure"));
     }
 
     #[test]

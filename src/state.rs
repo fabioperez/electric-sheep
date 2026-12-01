@@ -33,8 +33,28 @@ pub fn runtime_dir() -> PathBuf {
     } else {
         base.join("electric-sheep")
     };
-    let _ = fs::create_dir_all(&dir);
-    dir
+    if private_dir(&dir) {
+        return dir;
+    }
+    // Not this user's alone (on Linux without XDG_RUNTIME_DIR it is under
+    // the shared /tmp, where someone else can make it first). What is read
+    // from here decides which processes are stopped and what Claude loads.
+    let own = state_dir().join("run");
+    private_dir(&own);
+    own
+}
+
+/// Make `dir` if it is not there, and see that it is this user's alone: a
+/// real folder (not a link to one), theirs, closed to everyone else.
+fn private_dir(dir: &Path) -> bool {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
+    let Ok(meta) = fs::symlink_metadata(dir) else { return false };
+    if !meta.is_dir() || meta.uid() != unsafe { libc::getuid() } {
+        return false;
+    }
+    // Theirs but open to others (an earlier version made it so): close it.
+    meta.mode() & 0o077 == 0 || fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).is_ok()
 }
 
 pub fn config_path() -> PathBuf {
@@ -86,19 +106,32 @@ pub struct Config {
     /// A session whose processes hold more than this sleeps after the
     /// shorter wait. 0 turns the check off.
     pub rss_cap_mb: u64,
-    /// macOS memory pressure (1 normal, 2 warn, 4 critical) at or above
-    /// which idle sessions sleep after the shorter wait. 0 turns it off.
+    /// Memory pressure (1 normal, 2 warn, 4 critical) at or above which
+    /// idle sessions sleep after the shorter wait. 0 turns it off. macOS
+    /// reports the level itself; on Linux it is read off the share of
+    /// memory still available (under 15%: 2, under 5%: 4).
     pub pressure_level: u32,
-    /// Less swap than this left also counts as short on memory. 0 turns it off.
+    /// Less swap than this left also counts as short on memory. Off (0)
+    /// unless set: macOS adds swap files as it needs them, so little free
+    /// swap is its normal state, and a Linux machine set up with a small
+    /// swap would always count as short.
     pub swap_free_mb: u64,
     /// After the agent exits, stop the processes it started and left running.
     pub cleanup_leftovers: bool,
     /// Regexes on a command line: a leftover matching one is spared.
     pub cleanup_keep: Vec<String>,
-    /// When a Claude session falls asleep, ask a small model what it was
-    /// about and what is open, for the sleep screen.
+    /// When a session falls asleep, have Claude (`claude -p`, the model
+    /// below) say what it was about and what is open, for the sleep screen.
+    /// The end of the conversation, tool output included, is sent to it.
     pub summary: bool,
     pub summary_model: String,
+    /// Summarize Codex conversations too. Off unless set: it sends an
+    /// OpenAI conversation to Anthropic. Without it a sleeping Codex
+    /// session shows its last exchange instead.
+    pub summary_codex: bool,
+    /// Why the config file could not be used, when it could not.
+    #[serde(skip)]
+    pub error: Option<String>,
 }
 
 impl Default for Config {
@@ -115,11 +148,13 @@ impl Default for Config {
             pressure_idle_minutes: 5.0,
             rss_cap_mb: 1500,
             pressure_level: 4,
-            swap_free_mb: 512,
+            swap_free_mb: 0,
             cleanup_leftovers: true,
             cleanup_keep: vec!["claude-mem".into(), "chroma".into()],
             summary: true,
             summary_model: "claude-sonnet-5-5".into(),
+            summary_codex: false,
+            error: None,
         }
     }
 }
@@ -127,10 +162,8 @@ impl Default for Config {
 impl Config {
     /// Read on every check so edits apply to running sessions.
     pub fn load() -> Self {
-        let mut cfg: Config = fs::read_to_string(config_path())
-            .ok()
-            .and_then(|s| toml::from_str(&s).ok())
-            .unwrap_or_default();
+        // No file: the defaults.
+        let mut cfg = fs::read_to_string(config_path()).map(|s| Self::parse(&s)).unwrap_or_default();
         if let Some(secs) = std::env::var("ELECTRIC_SHEEP_IDLE_SECS").ok().and_then(|v| v.parse::<f64>().ok()) {
             cfg.idle_minutes = secs / 60.0;
         }
@@ -138,6 +171,34 @@ impl Config {
             cfg.enabled = false;
         }
         cfg
+    }
+
+    /// A config file's text. One that cannot be read as a config does not
+    /// fall back to the defaults: what the person turned off or excluded
+    /// in it would come back on. Instead nothing is put to sleep, stopped,
+    /// summarized or compacted until the file is fixed, and `error` says why.
+    pub fn parse(text: &str) -> Self {
+        match toml::from_str::<Config>(text) {
+            Ok(cfg) => match crate::leftovers::patterns(&cfg.cleanup_keep) {
+                Ok(_) => cfg,
+                // A process it was meant to spare would be stopped.
+                Err(e) => Config { cleanup_leftovers: false, error: Some(e), ..cfg },
+            },
+            Err(e) => Config {
+                enabled: false,
+                cleanup_leftovers: false,
+                summary: false,
+                compact_while_asleep: false,
+                error: Some({
+                    let what = e.message().lines().map(str::trim).collect::<Vec<_>>().join(", ");
+                    match e.span() {
+                        Some(at) => format!("line {}: {what}", text[..at.start.min(text.len())].lines().count().max(1)),
+                        None => what,
+                    }
+                }),
+                ..Config::default()
+            },
+        }
     }
 
     pub fn excludes(&self, cwd: &Path) -> bool {
@@ -312,7 +373,9 @@ pub fn journal(event: &str, fields: serde_json::Value) {
     use std::os::unix::fs::OpenOptionsExt;
     let path = state_dir().join("journal.jsonl");
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path) {
-        let _ = writeln!(f, "{}", journal_line(event, fields, now()));
+        // One write per line: two wrappers appending at once must not
+        // interleave theirs.
+        let _ = f.write_all(format!("{}\n", journal_line(event, fields, now())).as_bytes());
     }
 }
 
@@ -387,7 +450,33 @@ fn open_sessions(session_id: &str, except: Option<u32>) -> impl Iterator<Item = 
             let pid = v["pid"].as_u64().unwrap_or(0) as u32;
             v["sessionId"] == id.as_str() && pid > 0 && Some(pid) != except
                 && nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_ok()
+                && v["procStart"].as_str().and_then(|s| started_then(pid, s)).unwrap_or(true)
         })
+}
+
+/// Whether process `pid` is the one a registry entry was written by, going
+/// by when it started. A claude that died without removing its entry leaves
+/// a pid some other process gets later. None when that cannot be told.
+fn started_then(pid: u32, proc_start: &str) -> Option<bool> {
+    // The registry has `ps -o lstart` as read in UTC; in local time too, in
+    // case that changes.
+    let lstart = |utc: bool| {
+        let mut ps = std::process::Command::new("ps");
+        ps.args(["-o", "lstart=", "-p", &pid.to_string()]).env("LC_ALL", "C");
+        if utc {
+            ps.env("TZ", "UTC");
+        }
+        ps.output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    same_start(proc_start, &lstart(true)?, &lstart(false)?)
+}
+
+/// `recorded` against what `ps -o lstart` says now, in UTC and local time.
+/// None unless both read as a start time ("Tue Dec  1 14:24:53 2026").
+fn same_start(recorded: &str, utc: &str, local: &str) -> Option<bool> {
+    let words = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+    let (recorded, utc, local) = (words(recorded), words(utc), words(local));
+    (recorded.len() == 5 && utc.len() == 5).then(|| recorded == utc || recorded == local)
 }
 
 /// A person has this session open in another terminal: the pid of that
@@ -489,5 +578,80 @@ mod tests {
         assert_eq!(cfg.pressure_idle_minutes, 5.0);
         assert_eq!(cfg.rss_cap_mb, 1500);
         assert!(cfg.cleanup_leftovers);
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_read_turns_things_off_not_back_on() {
+        // The person turned summaries and the cleanup off; a typo further
+        // down must not turn them back on.
+        let cfg = Config::parse("summary = false\ncleanup_leftovers = false\nidle_minutes = \"soon\"\n");
+        assert!(cfg.error.is_some());
+        assert!(!cfg.enabled && !cfg.summary && !cfg.cleanup_leftovers && !cfg.compact_while_asleep);
+        let cfg = Config::parse("exclude_dirs = [\"~/work\"\n");
+        assert!(cfg.error.is_some() && !cfg.enabled);
+        // A keep pattern that is not a regex: sessions still sleep, nothing is swept.
+        let cfg = Config::parse("cleanup_keep = [\"redis\", \"my(server\"]\n");
+        assert!(cfg.error.as_deref().is_some_and(|e| e.contains("my(server")));
+        assert!(cfg.enabled && !cfg.cleanup_leftovers);
+        // A good file, and no file's worth of text, are used as they are.
+        let cfg = Config::parse("idle_minutes = 10\n");
+        assert!(cfg.error.is_none() && cfg.enabled && cfg.cleanup_leftovers && cfg.idle_minutes == 10.0);
+        assert!(Config::parse("").error.is_none());
+    }
+
+    #[test]
+    fn swap_and_codex_summaries_are_off_unless_asked_for() {
+        let cfg = Config::default();
+        assert_eq!(cfg.swap_free_mb, 0);
+        assert!(cfg.summary && !cfg.summary_codex);
+    }
+
+    #[test]
+    fn a_registry_entry_is_matched_by_start_time() {
+        let recorded = "Tue Dec  1 14:24:53 2026";
+        // The same process: ps in UTC says what the registry has.
+        assert_eq!(same_start(recorded, "Tue Dec  1 14:24:53 2026    \n", "Tue Dec  1 11:24:53 2026    \n"), Some(true));
+        // Another process that got the pid later.
+        assert_eq!(same_start(recorded, "Wed Dec  2 09:00:00 2026\n", "Wed Dec  2 06:00:00 2026\n"), Some(false));
+        // Recorded in local time.
+        assert_eq!(same_start("Tue Dec  1 11:24:53 2026", "Tue Dec  1 14:24:53 2026", "Tue Dec  1 11:24:53 2026"), Some(true));
+        // Not a start time as ps prints it, or no answer from ps: cannot tell.
+        assert_eq!(same_start("1796135095542", "Tue Dec  1 14:24:53 2026", "Tue Dec  1 11:24:53 2026"), None);
+        assert_eq!(same_start(recorded, "", ""), None);
+    }
+
+    #[test]
+    fn tells_a_live_process_from_one_that_took_its_pid() {
+        let me = std::process::id();
+        let ps = std::process::Command::new("ps").args(["-o", "lstart=", "-p", &me.to_string()]).env("LC_ALL", "C").env("TZ", "UTC").output().unwrap();
+        let started = String::from_utf8_lossy(&ps.stdout).trim().to_string();
+        assert_eq!(started_then(me, &started), Some(true));
+        assert_eq!(started_then(me, "Thu Jan  1 00:00:00 1970"), Some(false));
+        assert_eq!(started_then(me, "not a time"), None);
+    }
+
+    #[test]
+    fn the_runtime_folder_is_closed_to_others() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let base = std::env::temp_dir().join(format!("electric-sheep-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        // Made fresh: closed.
+        let made = base.join("made");
+        assert!(private_dir(&made));
+        assert_eq!(fs::metadata(&made).unwrap().permissions().mode() & 0o777, 0o700);
+        // There already and open (an earlier version made it so): closed now.
+        let open = base.join("open");
+        fs::create_dir_all(&open).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(private_dir(&open));
+        assert_eq!(fs::metadata(&open).unwrap().permissions().mode() & 0o777, 0o700);
+        // A link someone put where the folder goes, or a file: not used.
+        let link = base.join("link");
+        symlink(&made, &link).unwrap();
+        assert!(!private_dir(&link));
+        let file = base.join("file");
+        fs::write(&file, b"").unwrap();
+        assert!(!private_dir(&file));
+        let _ = fs::remove_dir_all(&base);
     }
 }

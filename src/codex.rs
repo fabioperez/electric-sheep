@@ -1,15 +1,20 @@
 //! Codex (OpenAI's `codex` CLI) support: the same wrapper, with Codex's own
 //! session log in place of Claude's hooks and registry.
 //!
-//! Codex has no hook or extension the wrapper could load, so what it knows
-//! comes from two places anyone can read:
+//! Codex's hooks only run once the person has reviewed and trusted them, so
+//! the wrapper does not rely on any. What it knows comes from places anyone
+//! can read:
 //!
 //!   - the screen, classified by herdr's Codex rules (detect.rs): working,
-//!     waiting on the person, or idle;
+//!     waiting on the person, or idle; and Codex's own line saying commands
+//!     it started are still running in background terminals;
 //!   - the session's log, `~/.codex/sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl`,
 //!     which Codex keeps open while it runs. Its name gives the session id,
 //!     its first line the folder, and `task_started` / `task_complete` /
-//!     `turn_aborted` events say whether a turn is running.
+//!     `turn_aborted` events say whether a turn is running;
+//!   - the processes below it.
+//!
+//! Codex runs with `--no-daemon` under the wrapper (see [`own_server`]).
 //!
 //! A sleeping session comes back with `codex resume <flags> <id>`, in the
 //! folder it ran in.
@@ -96,11 +101,45 @@ pub fn wants_wrapping(args: &[String]) -> bool {
         && !options.iter().any(|o| NOT_WRAPPED.contains(&name_of(&o[0])))
 }
 
+/// Options naming a folder. A relative one is meant from where the session
+/// was started, and a resume starts in the session's own folder.
+const DIR_FLAGS: &[&str] = &["-C", "--cd", "--add-dir"];
+
 /// The options to resume with: the ones the session was started with,
 /// without those that only made sense the first time. `codex resume` takes
-/// the same options as `codex`.
-pub fn resume_args(args: &[String]) -> Vec<String> {
-    parse(args).0.into_iter().filter(|o| !NOT_RESUMED.contains(&name_of(&o[0]))).flatten().collect()
+/// the same options as `codex`. `base`: the folder it was started in, which
+/// relative folders are made absolute from.
+pub fn resume_args(args: &[String], base: &Path) -> Vec<String> {
+    let abs = |dir: &str| base.join(dir).to_string_lossy().into_owned();
+    parse(args).0.into_iter()
+        .filter(|o| !NOT_RESUMED.contains(&name_of(&o[0])))
+        .flat_map(|mut o| {
+            if DIR_FLAGS.contains(&name_of(&o[0])) {
+                match o[0].split_once('=') {
+                    Some((name, dir)) => o[0] = format!("{name}={}", abs(dir)),
+                    None => {
+                        if let Some(dir) = o.get_mut(1) {
+                            *dir = abs(dir);
+                        }
+                    }
+                }
+            }
+            o
+        })
+        .collect()
+}
+
+/// Codex by default hands the conversation to a background server that
+/// every Codex window shares and that outlives them. Putting the window to
+/// sleep would free next to nothing, the session log would be open in the
+/// server instead of the process the wrapper watches, and the server would
+/// look like something the first session left behind. So a wrapped Codex
+/// runs its own (`--no-daemon`), as Herdr starts it.
+pub fn own_server(mut args: Vec<String>) -> Vec<String> {
+    if !parse(&args).0.iter().any(|o| o[0] == "--no-daemon") {
+        args.insert(0, "--no-daemon".into());
+    }
+    args
 }
 
 /// Codex's data folder.
@@ -137,6 +176,63 @@ pub fn open_log(pid: u32) -> Option<PathBuf> {
     }
     let out = Command::new("lsof").args(["-a", "-p", &pid.to_string(), "-d", "0-999", "-Fn"]).output().ok()?;
     log_in(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// A process other than this one that has the log open: a Codex running
+/// this conversation. Codex keeps its session's log open while it runs.
+pub fn opened_by(log: &Path) -> Option<u32> {
+    let me = std::process::id();
+    if Path::new("/proc/self/fd").is_dir() {
+        // Linux: every process's open files are there to read.
+        return fs::read_dir("/proc").ok()?.flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|pid| *pid != me)
+            .find(|pid| {
+                fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten()
+                    .any(|fd| fs::read_link(fd.path()).is_ok_and(|p| p == log))
+            });
+    }
+    let out = Command::new("lsof").arg("-t").arg("--").arg(log).output().ok()?;
+    String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse::<u32>().ok()).find(|pid| *pid != me)
+}
+
+/// Codex's own word that commands it started are still running, the line
+/// under its last answer: "1 background terminal running · /ps to view".
+pub fn says_background(screen: &str) -> bool {
+    screen.lines().any(|l| {
+        let (n, rest) = l.trim_start().split_once(' ').unwrap_or(("", ""));
+        !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) && rest.starts_with("background terminal")
+    })
+}
+
+/// How many processes below `codex` sit on a terminal of their own: Codex
+/// gives each background command one. Its MCP servers and helpers share
+/// Codex's terminal or have none. `ps`: lines of `pid ppid tty`.
+pub fn terminals_below(ps: &str, codex: u32) -> usize {
+    let procs: Vec<(u32, u32, &str)> = ps.lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?, f.next()?))
+        })
+        .collect();
+    let Some(own) = procs.iter().find(|p| p.0 == codex).map(|p| p.2) else { return 0 };
+    let (mut below, mut parents) = (vec![], vec![codex]);
+    while let Some(parent) = parents.pop() {
+        for p in procs.iter().filter(|p| p.1 == parent && p.0 != codex) {
+            if !below.contains(&p.0) {
+                below.push(p.0);
+                parents.push(p.0);
+            }
+        }
+    }
+    procs.iter().filter(|p| below.contains(&p.0) && !matches!(p.2, "?" | "??" | "-") && p.2 != own).count()
+}
+
+/// Commands Codex started in background terminals are still running, going
+/// by its processes.
+pub fn has_background_terminals(codex: u32) -> bool {
+    Command::new("ps").args(["-A", "-o", "pid=,ppid=,tty="]).output()
+        .is_ok_and(|o| terminals_below(&String::from_utf8_lossy(&o.stdout), codex) > 0)
 }
 
 /// A session's log, by its id.
@@ -266,12 +362,44 @@ mod tests {
 
     #[test]
     fn resume_keeps_options_drops_the_rest() {
+        let resume_args = |a: &[String]| resume_args(a, Path::new("/started/here"));
         assert_eq!(resume_args(&v(&["-m", "gpt-6", "--no-daemon", "fix the bug"])), v(&["-m", "gpt-6", "--no-daemon"]));
         assert_eq!(resume_args(&v(&["--no-daemon", "resume", "--last"])), v(&["--no-daemon"]));
         assert_eq!(resume_args(&v(&["resume", "01a231b9-dfc0-7993-a3e1-12e79883e5e8", "-s", "read-only"])), v(&["-s", "read-only"]));
         assert_eq!(resume_args(&v(&["-i", "a.png", "b.png", "--search", "look"])), v(&["--search"]));
         assert_eq!(resume_args(&v(&["--model=o3", "--worktree", "-C", "/work"])), v(&["--model=o3", "-C", "/work"]));
         assert_eq!(resume_args(&v(&["-a", "never", "--", "--not-an-option"])), v(&["-a", "never"]));
+    }
+
+    #[test]
+    fn a_resume_names_folders_from_where_the_session_started() {
+        // The resume starts in the session's folder (here /started/here/sub):
+        // a relative `-C sub` would be applied a second time.
+        let resume_args = |a: &[&str]| resume_args(&v(a), Path::new("/started/here"));
+        assert_eq!(resume_args(&["-C", "sub", "--add-dir", "../lib"]), v(&["-C", "/started/here/sub", "--add-dir", "/started/here/../lib"]));
+        assert_eq!(resume_args(&["--cd=sub", "--add-dir=/abs"]), v(&["--cd=/started/here/sub", "--add-dir=/abs"]));
+    }
+
+    #[test]
+    fn a_wrapped_codex_runs_its_own_server() {
+        assert_eq!(own_server(v(&["fix the bug"])), v(&["--no-daemon", "fix the bug"]));
+        assert_eq!(own_server(v(&["resume", "--no-daemon", "--last"])), v(&["resume", "--no-daemon", "--last"]));
+        // The prompt's words are not options.
+        assert_eq!(own_server(v(&["--", "--no-daemon"])), v(&["--no-daemon", "--", "--no-daemon"]));
+    }
+
+    #[test]
+    fn sees_background_terminals() {
+        let screen = "• started\n\n  Worked for 7s • 12:00\n\n  1 background terminal running · /ps to view · /stop to close\n\n› Ask Codex to do anything\n";
+        assert!(says_background(screen));
+        assert!(says_background("  3 background terminals running · /ps to view"));
+        assert!(!says_background("• I ran it in a background terminal.\n› Ask Codex to do anything\n"));
+        // codex (10) on ttys052: an MCP server on the same terminal, a helper
+        // with none, a background command on its own, and a stranger's.
+        let ps = "10 9 ttys052\n11 10 ttys052\n12 10 ??\n13 10 ttys054\n14 13 ttys054\n20 1 ttys060\n";
+        assert_eq!(terminals_below(ps, 10), 2);
+        assert_eq!(terminals_below("10 9 ttys052\n11 10 ttys052\n12 10 ??\n", 10), 0);
+        assert_eq!(terminals_below(ps, 99), 0);
     }
 
     #[test]

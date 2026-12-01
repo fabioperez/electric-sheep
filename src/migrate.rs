@@ -96,13 +96,15 @@ fn is_wrapper(p: &Value) -> bool {
     let argv: Vec<&str> = p["argv"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
     let argv0 = argv.first().copied().unwrap_or("");
     let base = argv0.rsplit('/').next().unwrap_or("");
-    if base.starts_with("python") || argv.iter().any(|a| a.contains("electric-sheep")) {
+    // Under this name, or the one it had before.
+    const NAMES: [&str; 2] = ["electric-sheep", "claude-hibernate"];
+    if base.starts_with("python") || argv.iter().any(|a| NAMES.iter().any(|n| a.contains(n))) {
         return true;
     }
     // After an upgrade the old binary shows as "electric-sheep (deleted)".
     let exe = p["pid"].as_u64().and_then(|pid| std::fs::read_link(format!("/proc/{pid}/exe")).ok());
-    exe.is_some_and(|e| e.to_string_lossy().trim_end_matches(" (deleted)").ends_with("/electric-sheep"))
-        || std::fs::canonicalize(argv0).ok().is_some_and(|e| e.file_name().is_some_and(|n| n == "electric-sheep"))
+    exe.is_some_and(|e| NAMES.iter().any(|n| e.to_string_lossy().trim_end_matches(" (deleted)").ends_with(&format!("/{n}"))))
+        || std::fs::canonicalize(argv0).ok().is_some_and(|e| e.file_name().and_then(|f| f.to_str()).is_some_and(|f| NAMES.contains(&f)))
 }
 
 fn is_claude(p: &Value) -> bool {

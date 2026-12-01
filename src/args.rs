@@ -49,13 +49,13 @@ pub fn wants_wrapping(args: &[String]) -> bool {
         && !args.iter().any(|a| NON_INTERACTIVE.contains(&a.split_once('=').map_or(a.as_str(), |(n, _)| n)))
 }
 
-/// A user-supplied --settings would compete with the one we inject.
 /// Started with `--remote-control`: the session is meant to stay reachable
 /// from claude.ai and the phone.
 pub fn has_remote_control(args: &[String]) -> bool {
     args.iter().take_while(|a| *a != "--").any(|a| a == "--remote-control" || a.starts_with("--remote-control="))
 }
 
+/// A user-supplied --settings would compete with the one we inject.
 pub fn has_own_settings(args: &[String]) -> bool {
     args.iter().any(|a| a == "--settings" || a.starts_with("--settings="))
 }
