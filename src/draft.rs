@@ -8,7 +8,7 @@
 //! pi: its extension does the same with the editor (pi.rs).
 //!
 //! The wrapper passes the draft to the resumed process in `<pid>.draft-in`,
-//! named by CLAUDE_HIBERNATE_DRAFT_IN, and removes the file once it is back.
+//! named by ELECTRIC_SHEEP_DRAFT_IN, and removes the file once it is back.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,8 +17,8 @@ use serde::Deserialize;
 
 use crate::state::{runtime_dir, write_atomic};
 
-pub const OUT_ENV: &str = "CLAUDE_HIBERNATE_DRAFT_OUT";
-pub const IN_ENV: &str = "CLAUDE_HIBERNATE_DRAFT_IN";
+pub const OUT_ENV: &str = "ELECTRIC_SHEEP_DRAFT_OUT";
+pub const IN_ENV: &str = "ELECTRIC_SHEEP_DRAFT_IN";
 
 const MOD_FILES: &[(&str, &str)] = &[
     (".claude-plugin/plugin.json", include_str!("../claude-mod/.claude-plugin/plugin.json")),
@@ -50,6 +50,39 @@ pub fn in_path(wrapper_pid: u32) -> PathBuf {
 
 pub fn write_in(wrapper_pid: u32, text: &str) {
     write_atomic(&in_path(wrapper_pid), serde_json::json!({ "text": text }).to_string().as_bytes());
+}
+
+/// The copy that outlives the wrapper and a reboot: the runtime dir is
+/// temporary, and a draft is the one thing a sleeping session holds that is
+/// saved nowhere else.
+pub fn kept_path(session_id: &str) -> PathBuf {
+    crate::state::state_dir().join("drafts").join(format!("{session_id}.json"))
+}
+
+/// A session id that is safe as a file name and on a command line.
+pub fn plain_id(session_id: &str) -> bool {
+    !session_id.is_empty() && session_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+pub fn keep(session_id: &str, text: &str, cwd: &str) {
+    if plain_id(session_id) {
+        let body = serde_json::json!({ "text": text, "cwd": cwd, "at": crate::state::now() });
+        crate::state::write_private(&kept_path(session_id), body.to_string().as_bytes());
+    }
+}
+
+pub fn kept(session_id: &str) -> Option<String> {
+    if !plain_id(session_id) {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(kept_path(session_id)).ok()?).ok()?;
+    v["text"].as_str().filter(|t| !t.trim().is_empty()).map(String::from)
+}
+
+pub fn forget(session_id: &str) {
+    if plain_id(session_id) {
+        let _ = fs::remove_file(kept_path(session_id));
+    }
 }
 
 /// What the Claude mod reports (claude-mod/hooks/register.ts).
@@ -127,6 +160,14 @@ mod tests {
         assert!(unrestorable("see [Image #1] here").is_some());
         assert!(unrestorable("[Pasted text #2 +40 lines]").is_some());
         assert!(unrestorable("plain\nmulti-line").is_none());
+    }
+
+    #[test]
+    fn only_plain_session_ids_name_a_file() {
+        assert!(plain_id("36c15390-577f-4ced-97db-20dfc9db7735"));
+        assert!(!plain_id(""));
+        assert!(!plain_id("../../etc/passwd"));
+        assert!(kept("../x").is_none());
     }
 
     #[test]

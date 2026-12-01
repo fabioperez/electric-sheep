@@ -1,11 +1,11 @@
-id = "novarii.claude-hibernate"
-name = "claude-hibernate"
+id = "fabioperez.electric-sheep"
+name = "electric-sheep"
 version = "0.1.0"
 min_herdr_version = "0.7.5"
 description = "Hibernate idle Claude Code agents (~300 MB to ~2 MB each) and wake them on the first keystroke"
 platforms = ["linux", "macos"]
 
-# Installs the claude-hibernate binary into cargo's bin directory, which stays
+# Installs the electric-sheep binary into cargo's bin directory, which stays
 # put across plugin updates (the `claude` shim points at it). Needs cargo.
 [[build]]
 command = ["cargo", "install", "--path", ".", "--locked"]
@@ -40,14 +40,14 @@ command = ["sh", "-c", "exec \"${HERDR_BIN_PATH:-herdr}\" plugin pane open --plu
 
 [[actions]]
 id = "migrate"
-title = "Move running Claude agents under claude-hibernate"
+title = "Move running Claude agents under electric-sheep"
 description = "Lists the agents that can be moved, asks, then restarts each one in place with its session"
 contexts = ["global"]
 command = ["sh", "-c", "exec \"${HERDR_BIN_PATH:-herdr}\" plugin pane open --plugin \"$HERDR_PLUGIN_ID\" --entrypoint migrate"]
 
 [[actions]]
 id = "install-shim"
-title = "Set up the claude-hibernate shim"
+title = "Set up the electric-sheep shim"
 description = "Put the `claude` shim on PATH (adds one line to your shell rc) so new sessions hibernate"
 contexts = ["global"]
 command = ["sh", "-c", "exec \"${HERDR_BIN_PATH:-herdr}\" plugin pane open --plugin \"$HERDR_PLUGIN_ID\" --entrypoint install-shim"]
@@ -62,7 +62,7 @@ command = ["sh", "herdr/run.sh", "status", "--watch"]
 
 [[panes]]
 id = "migrate"
-title = "Move Claude agents under claude-hibernate"
+title = "Move Claude agents under electric-sheep"
 placement = "popup"
 width = "90%"
 height = "80%"
@@ -70,7 +70,7 @@ command = ["sh", "herdr/run.sh", "--pause", "migrate", "--confirm"]
 
 [[panes]]
 id = "install-shim"
-title = "Set up the claude-hibernate shim"
+title = "Set up the electric-sheep shim"
 placement = "popup"
 width = 100
 height = 20

@@ -8,6 +8,9 @@
 //! Input that wakes the session is held and written to claude once it is
 //! ready, so nothing typed during the resume is lost.
 //!
+//! Codex runs under the same wrapper: its state comes from its screen and
+//! its session log (codex.rs), and it resumes with `codex resume <id>`.
+//!
 //! pi runs under the same wrapper. Its state comes from the extension in
 //! pi.rs instead of Claude's hooks and screen rules, and it resumes with
 //! `pi --session <file>`.
@@ -27,14 +30,14 @@ use anyhow::{Context, Result};
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::pty::{Winsize, openpty};
-use nix::sys::signal::{Signal, kill};
+use nix::sys::signal::{Signal, kill, killpg};
 use nix::sys::termios::{self, SetArg, Termios};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
 
-use crate::state::{Config, HookState, Status, now};
+use crate::state::{Config, Hold, HookState, Status, journal, now};
 use crate::pi::{self, PiState};
-use crate::{args, compact, detect, draft, herdr, hook};
+use crate::{args, codex, compact, detect, draft, herdr, hook, leftovers, memory, summary};
 
 nix::ioctl_read_bad!(get_winsize, libc::TIOCGWINSZ, Winsize);
 nix::ioctl_write_ptr_bad!(set_winsize, libc::TIOCSWINSZ, Winsize);
@@ -52,6 +55,8 @@ const READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Screen changes closer together than this are one burst of activity.
 const BURST_GAP: Duration = Duration::from_secs(5);
 const KILL_GRACE: Duration = Duration::from_secs(15);
+/// How often the agent's process tree is read, and the memory check redone.
+const SAMPLE_EVERY: Duration = Duration::from_secs(30);
 /// How long a resumed agent has to put the draft back before it is pasted.
 const DRAFT_WAIT: Duration = Duration::from_secs(8);
 /// Turn off the terminal modes claude may have left on: kitty keyboard,
@@ -130,6 +135,7 @@ fn new_parser(ws: &Winsize) -> vt100::Parser<TitleCb> {
 pub enum Agent {
     Claude,
     Pi,
+    Codex,
 }
 
 impl Agent {
@@ -137,6 +143,7 @@ impl Agent {
         match self {
             Agent::Claude => "claude",
             Agent::Pi => "pi",
+            Agent::Codex => "codex",
         }
     }
 }
@@ -145,6 +152,7 @@ struct Signals {
     winch: Arc<AtomicBool>,
     chld: Arc<AtomicBool>,
     term: Arc<AtomicBool>,
+    hup: Arc<AtomicBool>,
     sleep_now: Arc<AtomicBool>,
     wake_now: Arc<AtomicBool>,
     pipe: UnixStream,
@@ -166,7 +174,10 @@ impl Signals {
         Ok(Self {
             winch: flag(&[libc::SIGWINCH])?,
             chld: flag(&[libc::SIGCHLD])?,
-            term: flag(&[libc::SIGTERM, libc::SIGHUP])?,
+            term: flag(&[libc::SIGTERM])?,
+            // Told apart from SIGTERM: a hangup means the terminal is going
+            // away, and a sleeping session then keeps its labels (see finish).
+            hup: flag(&[libc::SIGHUP])?,
             sleep_now: flag(&[libc::SIGUSR1])?,
             wake_now: flag(&[libc::SIGUSR2])?,
             pipe: rx,
@@ -243,9 +254,48 @@ pub struct Session {
     /// went to sleep, and the last activity the extension reported.
     pi_resume: Option<(String, PathBuf)>,
     pi_seen_event: f64,
+    /// Codex: the session log it has open (none before the first prompt),
+    /// when that was last looked up, the last write to it already counted
+    /// as activity, and the folder to resume in, read when it went to sleep.
+    codex_log: Option<PathBuf>,
+    codex_checked: Option<Instant>,
+    codex_seen_write: f64,
+    codex_cwd: Option<PathBuf>,
     /// Unsent text the prompt held when the session went to sleep: shown on
     /// the sleep screen and put back on wake.
     draft: Option<String>,
+    /// Why the session is going to sleep: "idle", "rss", "pressure" or
+    /// "forced". For the journal and `status`.
+    sleep_reason: &'static str,
+    /// The agent's process tree as last read: what it holds, and what was
+    /// below the agent, to stop if it is still there once the agent is gone.
+    tree_kb: u64,
+    below: Vec<leftovers::Seen>,
+    sampled: Option<Instant>,
+    /// The memory check's last answer, and when it was made.
+    short: Option<&'static str>,
+    short_at: Option<Instant>,
+    /// Helpers still running (leftover sweeps, the summary), kept to be reaped.
+    sweepers: Vec<std::process::Child>,
+    /// While asleep: what the conversation was about, once it is known.
+    summary: summary::Summary,
+    /// While asleep: the folder's git branch, and the last thing the person
+    /// said with the agent's answer, shown until there is a summary.
+    branch: Option<String>,
+    last_exchange: Option<(String, String)>,
+    /// While asleep: why the last key did not wake it.
+    notice: Option<String>,
+    /// Ctrl+C on the sleep screen: leave the session closed and exit.
+    leaving: bool,
+    /// The Claude pid and session last written as terminal labels.
+    labelled: (Option<u32>, Option<String>),
+    /// In a Herdr app terminal: the state the agent last reported to it
+    /// ("working", "done", "idle"...), read from its output.
+    in_hc: bool,
+    reported: Option<String>,
+    /// The terminal went away under the wrapper (hangup), rather than the
+    /// wrapper being stopped in a terminal that lives on.
+    hung_up: bool,
 }
 
 fn stdin() -> BorrowedFd<'static> {
@@ -337,6 +387,7 @@ impl Session {
                 cwd: cwd.to_string_lossy().into_owned(),
                 since: now(),
                 herdr_pane: herdr::pane(),
+                terminal: herdr::terminal(),
                 ..Default::default()
             },
             cwd,
@@ -347,7 +398,27 @@ impl Session {
             resume_mode: None,
             pi_resume: None,
             pi_seen_event: 0.0,
+            codex_log: None,
+            codex_checked: None,
+            codex_seen_write: 0.0,
+            codex_cwd: None,
             draft: None,
+            sleep_reason: "idle",
+            tree_kb: 0,
+            below: vec![],
+            sampled: None,
+            short: None,
+            short_at: None,
+            sweepers: vec![],
+            summary: summary::Summary::default(),
+            branch: None,
+            last_exchange: None,
+            notice: None,
+            leaving: false,
+            labelled: (None, None),
+            in_hc: herdr::terminal().is_some(),
+            reported: None,
+            hung_up: false,
         })
     }
 
@@ -388,6 +459,8 @@ impl Session {
                 argv.push("--plugin-dir".into());
                 argv.push(draft::claude_mod_dir().to_string_lossy().into_owned());
             }
+            // Nothing to load into Codex: its screen and session log say enough.
+            Agent::Codex => {}
         }
         argv.extend_from_slice(claude_args);
         // A report is this process's: never one left by the one before.
@@ -402,8 +475,8 @@ impl Session {
             .stdin(slave.try_clone()?)
             .stdout(slave.try_clone()?)
             .stderr(slave.try_clone()?)
-            .env("CLAUDE_HIBERNATE_PID", self.me.to_string())
-            .env("CLAUDE_HIBERNATE_ARG0", self.agent.name());
+            .env("ELECTRIC_SHEEP_PID", self.me.to_string())
+            .env("ELECTRIC_SHEEP_ARG0", self.agent.name());
         if self.agent == Agent::Pi {
             cmd.env(pi::STATE_ENV, PiState::path(self.me));
         }
@@ -429,13 +502,190 @@ impl Session {
         self.parser = new_parser(&ws);
         self.child = Some(Child { pid: Pid::from_raw(child.id() as i32), claude: None, master: pty.master, stopping_since: None });
         self.status.child_pid = None;
+        // A new process tree: nothing known about it yet.
+        self.codex_checked = None;
+        self.below.clear();
+        self.sampled = None;
+        self.short_at = None;
         Ok(())
+    }
+
+    /// Read the agent's process tree: what it holds in all, and what is
+    /// below the agent. False when `ps` gave nothing.
+    fn sample_tree(&mut self) -> bool {
+        let Some(c) = &self.child else { return false };
+        let procs = memory::table();
+        if procs.is_empty() {
+            return false;
+        }
+        self.tree_kb = memory::tree_kb(&procs, c.pid.as_raw() as u32);
+        if let Some(agent) = c.claude {
+            self.below = leftovers::below(&procs, agent.as_raw() as u32);
+        }
+        self.sampled = Some(Instant::now());
+        true
+    }
+
+    /// How long the session may sit idle before it sleeps: the short wait
+    /// when its processes hold too much or the machine is short on memory,
+    /// the usual one otherwise. Sets why it would sleep.
+    fn idle_limit(&mut self, idle: f64) -> f64 {
+        let (usual, short) = (self.cfg.idle_minutes * 60.0, self.cfg.pressure_idle_minutes * 60.0);
+        self.sleep_reason = "idle";
+        if short >= usual || idle < short {
+            return usual;
+        }
+        if self.short_at.is_none_or(|t| t.elapsed() >= SAMPLE_EVERY) {
+            // The machine is only asked when the session's own size is fine.
+            self.short = memory::short(&self.cfg, self.tree_kb, &memory::Pressure::default())
+                .or_else(|| memory::short(&self.cfg, self.tree_kb, &memory::pressure()));
+            self.short_at = Some(Instant::now());
+        }
+        match self.short {
+            Some(why) => {
+                self.sleep_reason = why;
+                short
+            }
+            None => usual,
+        }
+    }
+
+    /// Once the agent is gone: stop what it started and left running.
+    fn sweep(&mut self) {
+        let seen = std::mem::take(&mut self.below);
+        if !self.cfg.cleanup_leftovers {
+            return;
+        }
+        let session = self.status.session_id.as_deref();
+        if let Some(child) = leftovers::sweep_later(&self.exe, self.me, session, &seen, &self.cfg.cleanup_keep) {
+            self.sweepers.push(child);
+        }
+    }
+
+    /// Ctrl+C on the sleep screen: the person wants the shell back, not the
+    /// session. Say how to open the conversation again and exit; it stays
+    /// saved, and so does a draft.
+    fn leave(&mut self) -> i32 {
+        self.stop_compacting();
+        // Modes first: leaving the alternate screen also puts the cursor
+        // back where it was saved, which would land the shell's prompt on
+        // top of these lines. `finish` then leaves the screen alone.
+        let mut s = format!("{RESET_MODES}\x1b[2J\x1b[H");
+        s.push_str(&format!("{}: closed here, the conversation is saved.\r\n", env!("CARGO_PKG_NAME")));
+        if let Some(cmd) = self.resume_command() {
+            s.push_str(&format!("To open it again:\r\n\r\n  {cmd}\r\n"));
+        }
+        if let (Some(_), Some(id)) = (&self.draft, &self.status.session_id) {
+            s.push_str(&format!("\r\nYour unsent draft is in {}\r\n", draft::kept_path(id).display()));
+        }
+        s.push_str("\r\n");
+        out(s.as_bytes());
+        journal("left", serde_json::json!({ "pid": self.me, "session": self.status.session_id, "resume": self.resume_command() }));
+        130
+    }
+
+    /// What the sleep screen shows besides the summary: the folder's branch
+    /// and the last exchange. Read once, when the session falls asleep.
+    fn remember_where_it_stood(&mut self, session_id: &str) {
+        self.branch = Command::new("git").args(["-C", &self.status.cwd, "branch", "--show-current"]).stderr(std::process::Stdio::null()).output().ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|b| !b.is_empty());
+        self.last_exchange = match self.agent {
+            Agent::Pi => None,
+            agent => summary::last_exchange_of(session_id, agent.name()),
+        };
+    }
+
+    /// Have the sleeping conversation summarized for its sleep screen; one
+    /// made since it last changed is shown at once.
+    fn summarize(&mut self, session_id: &str) {
+        self.remember_where_it_stood(session_id);
+        if !self.cfg.summary {
+            self.summary = summary::Summary::default();
+            return;
+        }
+        // Claude writes the summary, whoever's conversation it is.
+        let claude = match self.agent {
+            Agent::Claude => Some(self.real.clone()),
+            _ => args::find_real_claude(self.cfg.real_claude.as_deref(), args::Wait::No),
+        };
+        if let Some(claude) = claude
+            && let Some(child) = summary::start(&self.exe, session_id, &claude, self.agent.name())
+        {
+            self.sweepers.push(child);
+        }
+        self.summary = summary::read(session_id);
+    }
+
+    /// Tell Herdr the session sleeps. Its app lists a Claude session under
+    /// Sleeping from the labels; the status the agent last reported would
+    /// otherwise stand for as long as it sleeps, so it is set to idle, and
+    /// "finished, nobody looked yet" is kept as a label instead.
+    fn mark_asleep(&mut self) {
+        let unseen = self.reported.as_deref() == Some("done");
+        let asleep = match (&self.status.session_id, self.agent) {
+            (Some(id), Agent::Claude | Agent::Codex) => {
+                Some(herdr::Asleep { agent: self.agent.name(), session_id: id, title: &self.status.title, cwd: &self.status.cwd, unseen, since: self.status.since })
+            }
+            _ => None,
+        };
+        herdr::mark_asleep(self.agent.name(), asleep.as_ref());
+        // Under the name the agent itself reports with.
+        let app = match self.agent {
+            Agent::Claude => Some("claude-code"),
+            Agent::Codex => Some("codex"),
+            Agent::Pi => None,
+        };
+        if self.in_hc && let Some(app) = app && self.reported.take().is_some() {
+            out(&herdr::report_idle(app));
+        }
+    }
+
+    /// Tell Herdr which Claude and which conversation this terminal holds,
+    /// when either changed.
+    fn label(&mut self) {
+        if self.agent != Agent::Claude {
+            return;
+        }
+        let current = (self.status.child_pid, self.status.session_id.clone());
+        if current != self.labelled {
+            herdr::label_session(current.0, current.1.as_deref());
+            self.labelled = current;
+        }
+    }
+
+    /// The flags Claude is resumed with: its own, the permission mode it
+    /// was left in and the folders added since.
+    fn resume_flags(&self) -> Option<Vec<String>> {
+        match self.agent {
+            Agent::Claude => Some(args::for_resume(&self.args, self.resume_mode.as_deref(), &self.hooks().added_dirs)),
+            Agent::Codex => Some(codex::resume_args(&self.args)),
+            Agent::Pi => None,
+        }
+    }
+
+    /// The command that reopens this conversation by hand, for the journal.
+    fn resume_command(&self) -> Option<String> {
+        let id = self.status.session_id.as_deref()?;
+        let flags = self.resume_flags()?;
+        let (argv, cwd) = match self.agent {
+            Agent::Codex => {
+                let cwd = self.codex_cwd.as_ref().map(|c| c.to_string_lossy().into_owned()).unwrap_or_else(|| self.status.cwd.clone());
+                ([vec!["codex".to_string(), "resume".to_string()], flags, vec![id.to_string()]].concat(), cwd)
+            }
+            _ => ([vec!["claude".to_string()], flags, vec!["--resume".to_string(), id.to_string()]].concat(), self.status.cwd.clone()),
+        };
+        let argv: Vec<String> = argv.iter().map(|a| args::shell_quote(a)).collect();
+        Some(format!("cd {} && {}", args::shell_quote(&cwd), argv.join(" ")))
     }
 
     pub fn run(mut self) -> Result<i32> {
         let signals = Signals::install()?;
-        if self.agent == Agent::Claude {
-            detect::refresh_in_background();
+        match self.agent {
+            Agent::Claude => detect::refresh_in_background("claude"),
+            Agent::Codex => detect::refresh_in_background("codex"),
+            Agent::Pi => {}
         }
         self.raw_mode();
         let first_args = self.args.clone();
@@ -444,9 +694,60 @@ impl Session {
             return Err(e);
         }
         let code = self.event_loop(&signals);
-        out(RESET_MODES.as_bytes());
+        self.finish();
+        Ok(code)
+    }
+
+    fn finish(&mut self) {
+        if !self.leaving {
+            out(RESET_MODES.as_bytes());
+        }
         self.cooked_mode();
+        if self.labelled != (None, None) {
+            herdr::label_session(None, None);
+        }
+        // Stopped while asleep, in a terminal that lives on: nothing holds
+        // the session here any more. After a hangup (the terminal closed, the
+        // machine going down) the labels stay: they are how a terminal that
+        // comes back knows it held a sleeping session (`asleep <id>`).
+        if self.asleep && !self.hung_up {
+            herdr::mark_awake(self.agent.name());
+        }
         crate::state::cleanup(self.me);
+    }
+
+    /// Start on the sleep screen with no Claude running, for a conversation
+    /// that was asleep when its wrapper was lost (a reboot): it comes back
+    /// asleep instead of being resumed, and wakes on a key like any other.
+    pub fn run_asleep(mut self, session_id: String, title: Option<String>, since: Option<f64>) -> Result<i32> {
+        let transcript = match self.agent {
+            Agent::Codex => codex::log_of(&session_id),
+            _ => crate::state::transcript_path(&session_id),
+        }
+        .with_context(|| format!("no saved conversation for session {session_id}"))?;
+        if self.agent == Agent::Codex {
+            self.codex_cwd = codex::cwd_of(&transcript);
+        }
+        let signals = Signals::install()?;
+        detect::refresh_in_background(self.agent.name());
+        self.raw_mode();
+        self.asleep = true;
+        self.status.asleep = true;
+        // Asleep since when it first fell asleep, if the caller knows.
+        self.status.since = since.filter(|s| *s > 0.0 && *s <= now()).unwrap_or_else(now);
+        self.status.title = title.filter(|t| !t.is_empty()).unwrap_or_else(|| session_id.clone());
+        if self.agent == Agent::Claude {
+            self.resume_mode = crate::state::last_permission_mode(&transcript, &session_id);
+        }
+        self.draft = draft::kept(&session_id);
+        self.summarize(&session_id);
+        self.status.session_id = Some(session_id);
+        self.draw_sleep_screen();
+        self.mark_asleep();
+        self.label();
+        self.status.save();
+        let code = self.event_loop(&signals);
+        self.finish();
         Ok(code)
     }
 
@@ -481,8 +782,14 @@ impl Session {
                     Err(_) => {}
                 }
             }
+            if self.leaving {
+                return self.leave();
+            }
             if take(&signals.winch) {
                 self.resize();
+            }
+            if take(&signals.hup) {
+                return self.shutdown(Signal::SIGHUP);
             }
             if take(&signals.term) {
                 return self.shutdown(Signal::SIGTERM);
@@ -518,6 +825,9 @@ impl Session {
                     if stopping {
                         continue; // claude's goodbye text; the sleep screen replaces it
                     }
+                    if self.in_hc && let Some(state) = herdr::reported_state(&buf[..n]) {
+                        self.reported = Some(state);
+                    }
                     self.parser.process(&buf[..n]);
                     match &mut self.waking {
                         Some(w) if !w.revealed => w.output.extend_from_slice(&buf[..n]),
@@ -543,7 +853,9 @@ impl Session {
     fn on_input(&mut self, data: &[u8]) {
         if self.asleep {
             let keys = without_terminal_reports(data);
-            if !keys.is_empty() {
+            if CTRL_C.contains(&keys.as_slice()) {
+                self.leaving = true;
+            } else if !keys.is_empty() {
                 self.wake(keys);
             }
         } else if let Some(w) = &mut self.waking
@@ -590,15 +902,19 @@ impl Session {
         self.pump_output(&mut buf); // flush claude's last words to the terminal
         self.reveal(); // a resume that failed: show why
         self.waking = None;
+        self.status.waking = false;
         let hibernating = self.child.as_ref().is_some_and(|c| c.stopping_since.is_some());
         self.child = None;
         self.status.child_pid = None;
+        self.status.stopping = false;
+        self.sweep();
         if !hibernating {
             return Some(code); // the user quit claude
         }
         self.asleep = true;
         self.status.asleep = true;
         self.status.since = now();
+        self.status.slept_for = Some(self.sleep_reason.to_string());
         self.compacted_at = None;
         let id = self.status.session_id.clone().unwrap_or_default();
         if self.agent == Agent::Pi && self.cfg.sleep_with_draft {
@@ -606,6 +922,11 @@ impl Session {
         }
         if let Some(d) = &self.draft {
             log(&format!("asleep with a draft of {} chars", d.len()));
+            // The wrapper may not live to hand it back (a reboot, a kill).
+            draft::keep(&id, d, &self.status.cwd);
+        }
+        if self.agent == Agent::Codex {
+            self.summarize(&id);
         }
         if self.agent == Agent::Claude {
             self.resume_mode = crate::state::transcript_path(&id).and_then(|t| crate::state::last_permission_mode(&t, &id));
@@ -613,10 +934,25 @@ impl Session {
             if let Some(p) = &self.compact_plan {
                 log(&format!("will compact {} tokens in {:.0}s", p.tokens, p.at - now()));
             }
+            self.summarize(&id);
         }
         self.draw_sleep_screen();
-        herdr::mark_asleep(self.agent.name());
+        self.mark_asleep();
+        self.label();
         self.status.save();
+        journal("sleep", serde_json::json!({
+            "pid": self.me,
+            "agent": self.agent.name(),
+            "session": self.status.session_id,
+            "title": self.status.title,
+            "cwd": self.status.cwd,
+            "terminal": self.status.terminal,
+            "reason": self.sleep_reason,
+            "freed_mb": self.status.freed_kb / 1024,
+            "draft_chars": self.draft.as_ref().map(|d| d.chars().count()),
+            "flags": self.resume_flags(),
+            "resume": self.resume_command(),
+        }));
         None
     }
 
@@ -640,9 +976,12 @@ impl Session {
     }
 
     fn shutdown(&mut self, sig: Signal) -> i32 {
+        self.hung_up = sig == Signal::SIGHUP;
         self.stop_compacting();
         let Some(pid) = self.child.as_ref().map(|c| c.pid) else { return 128 + sig as i32 };
         self.reveal();
+        self.sample_tree(); // what is below the agent now, for the sweep
+        let agent = self.child.as_ref().and_then(|c| c.claude);
         let _ = kill(pid, sig);
         let mut buf = vec![0u8; 64 * 1024];
         let deadline = Instant::now() + KILL_GRACE;
@@ -653,11 +992,16 @@ impl Session {
                 Ok(WaitStatus::StillAlive) => std::thread::sleep(Duration::from_millis(50)),
                 _ => {
                     self.pump_output(&mut buf);
+                    self.sweep();
                     return 128 + sig as i32;
                 }
             }
         }
         let _ = kill(pid, Signal::SIGKILL);
+        if let Some(agent) = agent {
+            let _ = killpg(agent, Signal::SIGKILL); // the agent leads its own group
+        }
+        self.sweep();
         128 + sig as i32
     }
 
@@ -668,7 +1012,8 @@ impl Session {
     }
 
     fn detect(&self) -> detect::Detection {
-        detect::claude().detect(&self.screen_text(), &self.parser.callbacks().title)
+        let rules = if self.agent == Agent::Codex { detect::codex() } else { detect::claude() };
+        rules.detect(&self.screen_text(), &self.parser.callbacks().title)
     }
 
     fn title(&self) -> String {
@@ -677,7 +1022,9 @@ impl Session {
             return if t.is_empty() { self.status.session_id.clone().unwrap_or_default() } else { t };
         }
         let t = self.parser.callbacks().title.trim();
-        // Drop claude's status glyph (spinner, ✳) before the session title.
+        // Codex: "<what it is about> | <folder>".
+        let t = if self.agent == Agent::Codex { t.rsplit_once(" | ").map_or(t, |(about, _)| about) } else { t };
+        // Drop the agent's status glyph (spinner, ✳) before the session title.
         let t = t.trim_start_matches(|c: char| !c.is_alphanumeric()).trim();
         if t.is_empty() { self.status.session_id.clone().unwrap_or_default() } else { t.to_string() }
     }
@@ -698,6 +1045,11 @@ impl Session {
                 let text = self.screen_text();
                 let state = self.detect().state;
                 (started && state == detect::State::Idle && detect::prompt_box_body(&text).is_some(), state)
+            }
+            Agent::Codex => {
+                // Ready once its composer is on screen and it is not busy.
+                let state = self.detect().state;
+                (state == detect::State::Idle && detect::codex_composer_visible(&self.screen_text()), state)
             }
             Agent::Pi => {
                 // The state file was cleared before the resume: a session_start
@@ -726,6 +1078,7 @@ impl Session {
             }
             self.draft = None;
             let _ = std::fs::remove_file(draft::in_path(self.me));
+            draft::forget(self.status.session_id.as_deref().unwrap_or_default());
         }
         if ready {
             log(&format!("ready after {:.2}s", elapsed.as_secs_f64()));
@@ -762,9 +1115,12 @@ impl Session {
         self.reveal();
         self.waking = None;
         self.last_activity = Instant::now();
+        self.status.waking = false;
+        self.status.save();
     }
 
     fn tick(&mut self) {
+        self.sweepers.retain_mut(|c| c.try_wait().ok().flatten().is_none());
         if self.waking.is_some() {
             return;
         }
@@ -772,6 +1128,11 @@ impl Session {
             && let Some(since) = c.stopping_since {
                 if since.elapsed() >= KILL_GRACE {
                     let _ = kill(c.pid, Signal::SIGKILL);
+                    // The leader forwards SIGTERM only; the agent leads its
+                    // own process group and would outlive a killed leader.
+                    if let Some(agent) = c.claude {
+                        let _ = killpg(agent, Signal::SIGKILL);
+                    }
                 }
                 return;
             }
@@ -788,8 +1149,15 @@ impl Session {
             c.claude = child_of(c.pid);
             self.status.child_pid = c.claude.map(|p| p.as_raw() as u32);
         }
+        if self.sampled.is_none_or(|t| t.elapsed() >= SAMPLE_EVERY) {
+            self.sample_tree();
+        }
         if self.agent == Agent::Pi {
             self.tick_pi();
+            return;
+        }
+        if self.agent == Agent::Codex {
+            self.tick_codex();
             return;
         }
 
@@ -825,10 +1193,11 @@ impl Session {
         if let Some(id) = hooks.session_id {
             self.status.session_id = Some(id);
         }
+        self.label();
         self.status.title = self.title();
         self.cfg = Config::load();
         let idle = self.last_activity.elapsed().as_secs_f64();
-        if idle >= self.cfg.idle_minutes * 60.0 {
+        if idle >= self.idle_limit(idle) {
             self.try_hibernate(false);
         }
         self.status.since = now() - idle;
@@ -857,6 +1226,8 @@ impl Session {
         let text = match self.agent {
             Agent::Claude => draft::ClaudeReport::load(&draft::out_path(self.me))?.text,
             Agent::Pi => self.pi_state().draft_text,
+            // Not readable for Codex: a draft keeps it awake instead.
+            Agent::Codex => return None,
         };
         (!text.trim().is_empty()).then_some(text)
     }
@@ -866,8 +1237,87 @@ impl Session {
         let restored = match self.agent {
             Agent::Claude => draft::ClaudeReport::load(&draft::out_path(self.me)).map_or(0.0, |r| r.restored),
             Agent::Pi => self.pi_state().draft_restored,
+            Agent::Codex => 0.0,
         };
         (restored != 0.0).then_some(restored > 0.0)
+    }
+
+    /// Codex's idle clock runs from the last key typed, the last write to
+    /// its session log (a prompt, an answer, a tool call) and any moment its
+    /// screen shows it working or waiting on the person. The screen alone
+    /// is not used: its footer and hints can change with nothing happening.
+    fn tick_codex(&mut self) {
+        // The log appears with the first prompt, and is another one after
+        // /new or a switch to another session.
+        let every = if self.codex_log.is_some() { SAMPLE_EVERY } else { Duration::from_secs(5) };
+        if self.codex_checked.is_none_or(|t| t.elapsed() >= every)
+            && let Some(pid) = self.child.as_ref().and_then(|c| c.claude)
+        {
+            self.codex_checked = Some(Instant::now());
+            if let Some(log) = codex::open_log(pid.as_raw() as u32) {
+                if self.codex_log.as_ref() != Some(&log) {
+                    self.codex_seen_write = 0.0;
+                }
+                self.status.session_id = codex::session_id_of(&log);
+                self.codex_log = Some(log);
+            }
+        }
+        if let Some(at) = self.codex_log.as_deref().and_then(codex::written_at)
+            && at > self.codex_seen_write
+        {
+            self.codex_seen_write = at;
+            let ago = Duration::from_secs_f64((now() - at).max(0.0));
+            let when = Instant::now().checked_sub(ago).unwrap_or_else(Instant::now);
+            self.last_activity = self.last_activity.max(when);
+            self.status.held_by = None; // re-evaluated once idle again
+        }
+        if self.detect().state != detect::State::Idle {
+            self.last_activity = Instant::now();
+        }
+        self.status.title = self.title();
+        self.cfg = Config::load();
+        let idle = self.last_activity.elapsed().as_secs_f64();
+        if idle >= self.idle_limit(idle) {
+            self.try_hibernate(false);
+        }
+        self.status.since = now() - idle;
+        self.status.save();
+    }
+
+    /// Codex's composer holds text the person typed. An empty one shows a
+    /// dimmed hint ("Ask Codex to do anything"), which is not theirs. When
+    /// the composer cannot be found, assume it does.
+    fn codex_has_draft(&self) -> bool {
+        let screen = self.parser.screen();
+        let (rows, cols) = screen.size();
+        let composer = (0..rows.get()).rev().find(|r| screen.cell(*r, 0).is_some_and(|c| c.contents() == "›"));
+        let Some(row) = composer else { return true };
+        (2..cols.get()).filter_map(|col| screen.cell(row, col)).any(|c| !c.contents().trim().is_empty() && !c.dim())
+    }
+
+    /// Why a Codex session cannot sleep right now, if anything.
+    fn codex_held_by(&self) -> Option<String> {
+        // Nothing to resume before the first prompt: no session exists yet.
+        let Some(log) = &self.codex_log else { return Some("no session yet".into()) };
+        let d = self.detect();
+        if d.state != detect::State::Idle {
+            let state = format!("{:?}", d.state).to_lowercase();
+            return Some(match d.rule {
+                Some(rule) => format!("codex {state} ({rule})"),
+                None => format!("codex {state}"),
+            });
+        }
+        // Its own record, as a second opinion on the screen.
+        if codex::turn_running(log) {
+            return Some("codex says a turn is running".into());
+        }
+        // Typed since the conversation last moved: unless the composer shows
+        // only its hint, a draft is waiting, and Codex has no way to hand
+        // one back after a resume.
+        if self.last_input_at > codex::written_at(log).unwrap_or(0.0) && self.codex_has_draft() {
+            return Some("unsent text in the prompt".into());
+        }
+        None
     }
 
     /// pi's idle clock runs from the last key typed and the last thing the
@@ -891,7 +1341,7 @@ impl Session {
         self.status.title = self.title();
         self.cfg = Config::load();
         let idle = self.last_activity.elapsed().as_secs_f64();
-        if idle >= self.cfg.idle_minutes * 60.0 {
+        if idle >= self.idle_limit(idle) {
             self.try_hibernate(false);
         }
         self.status.since = now() - idle;
@@ -906,6 +1356,11 @@ impl Session {
         if self.cfg.excludes(&self.cwd) {
             return Some("excluded directory".into());
         }
+        // Another program's say-so (`electric-sheep hold`): on screen,
+        // pinned, never to sleep.
+        if let Some(hold) = Hold::active(self.me) {
+            return Some(hold.why());
+        }
         if self.agent == Agent::Pi {
             let st = self.pi_state();
             let draft_ok = self.cfg.sleep_with_draft && st.polled_at >= self.last_input_at;
@@ -913,6 +1368,9 @@ impl Session {
                 return Some(why);
             }
             return None;
+        }
+        if self.agent == Agent::Codex {
+            return self.codex_held_by();
         }
         if !self.track_timers {
             return Some("--settings passed; cannot track timers".into());
@@ -933,8 +1391,9 @@ impl Session {
         // Remote Control reaches the session through this process, from
         // claude.ai or the phone; asleep, it would show as offline.
         let claude = self.child.as_ref().and_then(|c| c.claude);
-        if claude.and_then(|p| crate::state::claude_registry(p.as_raw() as u32))
-            .is_some_and(|r| r["bridgeSessionId"].is_string())
+        if args::has_remote_control(&self.args)
+            || claude.and_then(|p| crate::state::claude_registry(p.as_raw() as u32))
+                .is_some_and(|r| r["bridgeSessionId"].is_string())
         {
             return Some("Remote Control is on".into());
         }
@@ -945,6 +1404,14 @@ impl Session {
                 Some(rule) => format!("claude {state} ({rule})"),
                 None => format!("claude {state}"),
             });
+        }
+        // Claude's own word, as a second opinion: the screen rules can miss
+        // a dialog they have never seen, or a background agent with nothing
+        // on screen to show for it.
+        if let Some(status) = claude.and_then(|p| crate::state::claude_status(p.as_raw() as u32))
+            && status != "idle"
+        {
+            return Some(format!("claude says it is {status}"));
         }
         // Typed since the last submitted prompt: unless the prompt box is
         // visibly empty, assume a draft is waiting.
@@ -967,6 +1434,15 @@ impl Session {
     /// While asleep, compact the conversation when Claude would have, had it
     /// stayed open: one headless `/compact` before the prompt cache expires.
     fn tick_asleep(&mut self) {
+        if self.summary.pending
+            && let Some(id) = self.status.session_id.clone()
+        {
+            let latest = summary::read(&id);
+            if latest != self.summary {
+                self.summary = latest;
+                self.draw_sleep_screen();
+            }
+        }
         if let Some((child, _)) = &mut self.compactor {
             let Ok(Some(exit)) = child.try_wait() else { return };
             log(&format!("compaction finished: {exit}"));
@@ -1036,20 +1512,24 @@ impl Session {
         if self.asleep || self.waking.is_some() {
             return;
         }
-        let Some(child) = &self.child else { return };
-        if child.stopping_since.is_some() {
+        let Some((pid, agent)) = self.child.as_ref().filter(|c| c.stopping_since.is_none()).map(|c| (c.pid, c.claude)) else {
             return;
-        }
+        };
         self.status.held_by = self.held_by();
-        if self.status.held_by.is_some() {
+        if let Some(why) = self.status.held_by.clone() {
             if forced {
-                self.status.refused = Some((now(), self.status.held_by.clone().unwrap_or_default()));
+                self.status.refused = Some((now(), why.clone()));
                 self.status.save();
+                journal("refused", serde_json::json!({ "pid": self.me, "session": self.status.session_id, "why": why }));
             }
             return;
         }
-        let pid = child.pid;
-        self.status.freed_kb = rss_kb(pid) + child.claude.map(rss_kb).unwrap_or(0);
+        if forced {
+            self.sleep_reason = "forced";
+        }
+        // The whole tree, read now: it is what sleeping frees, and what is
+        // below the agent is what the sweep looks for afterwards.
+        self.status.freed_kb = if self.sample_tree() { self.tree_kb } else { rss_kb(pid) + agent.map(rss_kb).unwrap_or(0) };
         self.draft = if self.cfg.sleep_with_draft { self.last_draft() } else { None };
         if self.agent == Agent::Pi {
             let st = self.pi_state();
@@ -1057,10 +1537,17 @@ impl Session {
             self.pi_resume = st.session_file.map(|f| (f, cwd));
             self.status.session_id = st.session_id.or(self.status.session_id.take());
         }
+        if self.agent == Agent::Codex {
+            // Codex resumes a session from the folder it ran in.
+            self.codex_cwd = self.codex_log.as_deref().and_then(codex::cwd_of);
+        }
         self.status.title = self.title();
         if let Some(c) = &mut self.child {
             c.stopping_since = Some(Instant::now());
         }
+        // Known before the agent has exited: `sleep` reports it.
+        self.status.stopping = true;
+        self.status.save();
         let _ = kill(pid, Signal::SIGTERM);
     }
 
@@ -1105,26 +1592,68 @@ impl Session {
         s.push_str(&format!("\x1b]0;💤 {title}\x07"));
         let since = chrono_like(self.status.since);
         let freed = if self.status.freed_kb > 0 { format!(" · freed {} MB", self.status.freed_kb / 1024) } else { String::new() };
-        let cols = winsize().ws_col as usize;
-        for line in [
+        let ws = winsize();
+        let cols = ws.ws_col as usize;
+        let mut lines = vec![
             String::new(),
             format!("  💤  hibernated — {title}"),
             String::new(),
+            where_line(&self.status.cwd, self.branch.as_deref(), cols),
             format!("  session {}", self.status.session_id.as_deref().unwrap_or("?")),
             format!("  asleep since {since}{freed}"),
             self.compacted_at.map(|t| format!("  compacted at {}, before the prompt cache expired", chrono_like(t))).unwrap_or_default(),
             String::new(),
-        ]
-        .into_iter()
-        .chain(self.draft.as_deref().map(|d| {
-            let mut lines = vec!["  unsent draft, back in the prompt on wake:".to_string()];
+        ];
+        if let Some(d) = self.draft.as_deref() {
+            lines.push("  unsent draft, back in the prompt on wake:".to_string());
             lines.extend(draft::preview(d, cols, 8));
             lines.push(String::new());
-            lines
-        }).unwrap_or_default())
-        .chain(["  press any key to resume".to_string()])
-        {
-            s.extend(line.chars().take(cols));
+        }
+        let mut lines: Vec<String> = lines.into_iter().map(|l| l.chars().take(cols).collect()).collect();
+        // The summary takes the rows that are left; its lines come cut to
+        // the width already (and carry a style, which a cut would break).
+        let footer = if self.notice.is_some() { 5 } else { 3 };
+        let room = (ws.ws_row as usize).saturating_sub(lines.len() + footer);
+        if let Some(text) = &self.summary.text {
+            let summary = summary::lines(text, cols, room);
+            if !summary.is_empty() {
+                lines.extend(summary);
+                lines.push(String::new());
+            }
+        } else {
+            // No summary (yet): where the conversation stood, in its own words.
+            let mut room = room;
+            if self.summary.pending {
+                lines.push("  \x1b[2msummarizing the conversation…\x1b[0m".to_string());
+                lines.push(String::new());
+                room = room.saturating_sub(2);
+            } else if let Some(why) = &self.summary.warn {
+                lines.push(format!("  \x1b[2mno summary: {}\x1b[0m", why.chars().take(cols.saturating_sub(18)).collect::<String>()));
+                lines.push(String::new());
+                room = room.saturating_sub(2);
+            }
+            if let Some((asked, answered)) = &self.last_exchange
+                && room >= 4
+            {
+                let width = cols.saturating_sub(6);
+                let asked = summary::wrap(asked, width, 3.min(room / 3));
+                let answered = summary::wrap(answered, width, room.saturating_sub(asked.len() + 1));
+                for (i, l) in asked.iter().enumerate() {
+                    lines.push(format!("  \x1b[2m{} {l}\x1b[0m", if i == 0 { "❯" } else { " " }));
+                }
+                for (i, l) in answered.iter().enumerate() {
+                    lines.push(format!("  {} {l}", if i == 0 { "⏺" } else { " " }));
+                }
+                lines.push(String::new());
+            }
+        }
+        if let Some(notice) = &self.notice {
+            lines.extend(summary::wrap(notice, cols.saturating_sub(4), 2).into_iter().map(|l| format!("  \x1b[1m{l}\x1b[0m")));
+            lines.push(String::new());
+        }
+        lines.push("  press any key to resume \x1b[2m· ctrl+c for the shell\x1b[0m".to_string());
+        for line in lines {
+            s.push_str(&line);
             s.push_str("\r\n");
         }
         out(s.as_bytes());
@@ -1158,10 +1687,29 @@ impl Session {
         }
         log(&format!("wake input {:?}", String::from_utf8_lossy(&held_input)));
         self.stop_compacting();
+        // Open in another terminal meanwhile: two claudes writing one
+        // conversation would garble it. Stay asleep and say where it is.
+        if self.agent == Agent::Claude
+            && let Some(pid) = crate::state::session_open_interactively(&id)
+        {
+            self.notice = Some(format!("this conversation is open in another terminal (claude, pid {pid}); close it there to wake it here"));
+            self.draw_sleep_screen();
+            return;
+        }
+        journal("wake", serde_json::json!({
+            "pid": self.me,
+            "session": id,
+            "by": if held_input.is_empty() { "command" } else { "key" },
+            "asleep_secs": (now() - self.status.since).max(0.0).round(),
+        }));
+        self.notice = None;
         self.compact_plan = None;
         self.asleep = false;
         self.status.asleep = false;
         self.status.freed_kb = 0;
+        self.status.slept_for = None;
+        self.status.waking = true;
+        self.summary = summary::Summary::default();
         let hooks = self.hooks();
         let starts_before = hooks.session_starts;
         let (argv, cwd) = match self.agent {
@@ -1170,6 +1718,14 @@ impl Session {
                 argv.push("--resume".into());
                 argv.push(id);
                 (argv, None)
+            }
+            Agent::Codex => {
+                // `codex resume` takes the options `codex` does.
+                let mut argv = vec!["resume".to_string()];
+                argv.extend(codex::resume_args(&self.args));
+                argv.push(id);
+                self.codex_log = None;
+                (argv, self.codex_cwd.clone())
             }
             Agent::Pi => {
                 let Some((file, cwd)) = self.pi_resume.clone() else { return };
@@ -1190,10 +1746,17 @@ impl Session {
         log(&format!("resume with {argv:?}"));
         self.waking = Some(Waking { since: Instant::now(), starts_before, held_input, output: vec![], revealed: false });
         self.draw_waking_screen();
+        if self.agent != Agent::Pi {
+            herdr::mark_waking();
+        }
         if let Err(e) = self.spawn(&argv, cwd.as_deref()) {
+            herdr::mark_still_asleep();
             self.waking = None;
-            out(format!("\r\nclaude-hibernate: could not resume: {e:#}\r\n").as_bytes());
+            out(format!("\r\nelectric-sheep: could not resume: {e:#}\r\n").as_bytes());
             self.asleep = true;
+            self.status.asleep = true;
+            self.status.waking = false;
+            self.status.save();
             return;
         }
         self.status.since = now();
@@ -1246,11 +1809,34 @@ fn typed_preview(data: &[u8]) -> String {
 }
 
 pub(crate) fn log(msg: &str) {
-    if let Some(path) = std::env::var_os("CLAUDE_HIBERNATE_LOG") {
+    if let Some(path) = std::env::var_os("ELECTRIC_SHEEP_LOG") {
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(f, "{:.3} {msg}", now());
         }
+    }
+}
+
+/// Ctrl+C as a terminal sends it: ETX, or kitty-protocol CSI 99;5 u.
+const CTRL_C: &[&[u8]] = &[b"\x03", b"\x1b[99;5u"];
+
+/// The folder and its branch on one line of `cols`: a long path loses its
+/// start, not the branch.
+fn where_line(cwd: &str, branch: Option<&str>, cols: usize) -> String {
+    let branch = branch.map(|b| format!(" · {b}")).unwrap_or_default();
+    let folder = tilde(cwd);
+    let room = cols.saturating_sub(4 + branch.chars().count()).max(8);
+    let len = folder.chars().count();
+    let folder = if len > room { format!("…{}", folder.chars().skip(len - (room - 1)).collect::<String>()) } else { folder };
+    format!("  {folder}{branch}")
+}
+
+/// A path with the home folder as `~`.
+fn tilde(path: &str) -> String {
+    match std::env::var("HOME") {
+        Ok(home) if !home.is_empty() && path == home => "~".into(),
+        Ok(home) if !home.is_empty() && path.starts_with(&format!("{home}/")) => format!("~{}", &path[home.len()..]),
+        _ => path.to_string(),
     }
 }
 
@@ -1278,6 +1864,16 @@ mod tests {
         assert!(without_terminal_reports(b"\x1b[O\x1b[I").is_empty());
         assert_eq!(without_terminal_reports(b"\x1b[Ifix"), b"fix");
         assert_eq!(without_terminal_reports(b"\x1b[A"), b"\x1b[A"); // arrow keys still wake
+    }
+
+    #[test]
+    fn a_long_folder_keeps_its_end_and_the_branch() {
+        assert_eq!(where_line("/work/app", Some("main"), 80), "  /work/app · main");
+        assert_eq!(where_line("/work/app", None, 80), "  /work/app");
+        let line = where_line("/a/very/long/path/to/the/project/folder", Some("fix/login"), 30);
+        assert!(line.ends_with("folder · fix/login"), "{line}");
+        assert!(line.starts_with("  …"));
+        assert!(line.chars().count() <= 30);
     }
 
     #[test]

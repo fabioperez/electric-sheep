@@ -1,12 +1,12 @@
 <div align="center">
 
-# 💤 claude-hibernate
+# 💤 electric-sheep
 
 ### Idle Claude Code sessions: **~300 MB → 2 MB**
 
 Put idle sessions to sleep. Wake them with one keystroke.
 
-[![ci](https://github.com/novarii/claude-hibernate/actions/workflows/ci.yml/badge.svg)](https://github.com/novarii/claude-hibernate/actions/workflows/ci.yml)
+[![ci](https://github.com/fabioperez/electric-sheep/actions/workflows/ci.yml/badge.svg)](https://github.com/fabioperez/electric-sheep/actions/workflows/ci.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![platforms](https://img.shields.io/badge/platform-linux%20%7C%20macos-lightgrey)
 
@@ -17,7 +17,7 @@ Put idle sessions to sleep. Wake them with one keystroke.
 Every open Claude Code session holds **250–500 MB of RAM**, even one you
 haven't touched in days. Ten tabs is 3 GB. Fifty agents is a box that falls over.
 
-`claude-hibernate` puts idle sessions to sleep and brings them back the moment
+`electric-sheep` puts idle sessions to sleep and brings them back the moment
 you need them.
 
 |                 | Awake    | Hibernated |
@@ -38,17 +38,73 @@ you need them.
 Start typing and the same conversation is back in about 2 seconds, with
 everything you typed already in the prompt.
 
+## This fork
+
+Changes on top of [novarii/claude-hibernate](https://github.com/novarii/claude-hibernate):
+
+- **Sleeps early when memory is short.** A session whose whole process tree
+  holds more than `rss_cap_mb`, or any idle session while the machine is under
+  memory pressure (`pressure_level`, `swap_free_mb`), sleeps after
+  `pressure_idle_minutes` instead of `idle_minutes`. `0` turns a check off.
+  Memory figures count the whole tree (MCP servers, tool shells), not Claude alone.
+- **Stops what Claude left running.** Processes that were below Claude and
+  outlive it (an MCP server's browser, a stray sub-agent) are asked to exit and
+  then killed, after a sleep and after a normal exit. Only processes seen in
+  that Claude's own tree are touched, each known by pid and start time.
+  `cleanup_leftovers = false` turns it off; `cleanup_keep` spares command lines
+  matching a regex.
+- **Drafts survive the wrapper.** A sleeping session's unsent draft is also kept
+  in `~/.local/state/electric-sheep/drafts/` until it is back in the prompt.
+- **A summary on the sleep screen.** When a Claude session falls asleep, a small
+  model (`summary_model`, through `claude -p`) says what it was about, what was
+  done last and what is open. `summary = false` turns it off.
+- **A journal.** Every sleep (with its reason and resume command), wake, refused
+  sleep and cleanup is appended to `~/.local/state/electric-sheep/journal.jsonl`.
+- **Holds.** `electric-sheep hold <session...> [--ttl SECS] [--reason TEXT]`
+  keeps sessions awake for reasons the wrapper cannot see (on screen, pinned);
+  `unhold` releases them. `status --json` adds `state`, `rss_kb` and `hold`.
+- **`electric-sheep asleep <session id>`** starts a wrapper on its sleep screen
+  with Claude not running: a session that was asleep before a reboot comes back
+  asleep instead of being resumed.
+- **`electric-sheep config set <key> <value>`**, and `idle_minutes` defaults to 60.
+- **Herdr app (`hc`).** The wrapper labels its terminal with Claude's pid and
+  session (`claude.pid`, `claude.session`) and, while asleep, with the
+  `agent-sleep*` labels the app's Sleeping list reads.
+- Sessions started with `--remote-control` stay awake (as do ones that turn it on later).
+- **Ctrl+C on the sleep screen** gives the shell back instead of waking: the
+  session is closed there, and the command to open it again is printed.
+- **Never open twice.** A sleeping session whose conversation was opened in
+  another terminal meanwhile stays asleep and says where it is open.
+- **Claude's own word as a second check.** A session whose registry entry
+  (`~/.claude/sessions/<pid>.json`) says anything but `idle` stays awake, even
+  when the screen looks idle.
+- **The sleep screen says where things stood**: the folder and its git branch,
+  and, until the summary is there (or when there is none), the last thing you
+  said and Claude's answer.
+- `sleep` reports how much memory the sessions it put to sleep held.
+- **Codex.** `codex` sessions hibernate too (`electric-sheep install` adds a
+  `codex` shim where Codex is installed). Codex has no hooks to load, so the
+  wrapper reads its screen (herdr's Codex rules) and its session log
+  (`~/.codex/sessions/…/rollout-…-<id>.jsonl`): the id, the folder, and
+  whether a turn is running. It wakes with `codex resume <flags> <id>` in that
+  folder. Not possible for Codex: putting an unsent draft back (a draft keeps
+  the session awake instead), and carrying over an approval mode changed
+  inside the session.
+- **Anything typed into a sleeping terminal wakes it, including a message
+  another agent sends there** (Herdr's `hc send`, a sub-agent's note to its
+  parent). That is on purpose: the message is delivered as the first prompt.
+
 ## Install
 
 ```sh
-cargo install --git https://github.com/novarii/claude-hibernate
-claude-hibernate install --write-rc
+cargo install --git https://github.com/fabioperez/electric-sheep
+electric-sheep install --write-rc
 ```
 
 Open a new shell and use `claude` like you always do. That's it.
 
 Sessions already running keep going without it until they restart; `install`
-counts them. Inside [herdr](https://herdr.dev), `claude-hibernate migrate` moves
+counts them. Inside [herdr](https://herdr.dev), `electric-sheep migrate` moves
 them under it in place, each resuming the same conversation. It skips any agent
 that's working, waiting on you, or holding unsent text, so nothing is
 interrupted. Run from a Claude session (say, by asking Claude to set this up),
@@ -74,7 +130,7 @@ mode) and directories added with `/add-dir`.
 ## Commands
 
 ```
-$ claude-hibernate status
+$ electric-sheep status
      PID  AGENT  STATE    FOR    MEMORY  HELD BY          TITLE
  3727942  claude asleep  2h14m     2 MB                   Fix flaky auth test
  3729120  claude held      41m   318 MB  cron e3946f1b    Nightly report loop
@@ -85,17 +141,17 @@ $ claude-hibernate status
 ```
 
 ```
-claude-hibernate sleep <pid|id|all>   hibernate now
-claude-hibernate wake  <pid|id|all>   resume without switching tabs
-claude-hibernate status --watch       live view
-claude-hibernate migrate [--dry-run]  herdr: move running agents under the wrapper
-claude-hibernate config               show settings
-claude-hibernate uninstall
+electric-sheep sleep <pid|id|all>   hibernate now
+electric-sheep wake  <pid|id|all>   resume without switching tabs
+electric-sheep status --watch       live view
+electric-sheep migrate [--dry-run]  herdr: move running agents under the wrapper
+electric-sheep config               show settings
+electric-sheep uninstall
 ```
 
 ## Configure
 
-`~/.config/claude-hibernate/config.toml` (changes apply to running sessions):
+`~/.config/electric-sheep/config.toml` (changes apply to running sessions):
 
 ```toml
 idle_minutes = 30
@@ -125,7 +181,7 @@ pi's extension does the same with pi's editor.
 Where Claude has idle compaction turned on, it compacts a big conversation
 that has sat idle for a while, just before its one-hour prompt cache expires,
 so your next message doesn't reprocess all of it. A sleeping session has no
-Claude running to do that, so claude-hibernate does it for you, at the same
+Claude running to do that, so electric-sheep does it for you, at the same
 moment and under the same conditions: it runs `claude -p --resume <id> /compact`
 in the background, one session at a time, while the cache is still warm.
 
@@ -133,7 +189,7 @@ The conditions are Claude's, read from your machine: whether idle compaction
 is on and its token minimum and timing (200K tokens and about 54 minutes by
 default) come from Claude's cached feature flags, and the `idleCompaction`
 setting, `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`, and `DISABLE_AUTO_COMPACT`
-override them. When Claude wouldn't compact, neither does claude-hibernate.
+override them. When Claude wouldn't compact, neither does electric-sheep.
 It also skips a session you've meanwhile opened somewhere else, and waking the
 session cancels a compaction in progress.
 
@@ -151,7 +207,7 @@ sleeping agents keep their name, get a 💤 label, and wake on `herdr agent prom
 
 The same wrapper hibernates [pi](https://pi.dev) sessions (~180 MB each).
 Where pi is installed, `install` also puts a `pi` shim next to the `claude`
-one, so `pi` starts under it like `claude` does; `claude-hibernate pi [args]`
+one, so `pi` starts under it like `claude` does; `electric-sheep pi [args]`
 does the same without the shim. `status`, `sleep` and `wake` list and control
 both, with an AGENT column telling them apart.
 
@@ -181,27 +237,27 @@ left open doesn't hold the session awake; closing it loses nothing.
 In [herdr](https://herdr.dev), install it as a plugin instead (needs `cargo`):
 
 ```sh
-herdr plugin install novarii/claude-hibernate
+herdr plugin install fabioperez/electric-sheep
 ```
 
-Then run **Set up the claude-hibernate shim** once. The plugin adds:
+Then run **Set up the electric-sheep shim** once. The plugin adds:
 
 - **Hibernate this Claude agent** / **Wake this Claude agent** on the focused pane
 - **Hibernate all idle Claude agents**, with a note for any that stay awake and why
 - **Claude hibernation status**: a live popup of sessions, memory, and what holds them
-- **Move running Claude agents under claude-hibernate**: lists the agents it can
+- **Move running Claude agents under electric-sheep**: lists the agents it can
   move, asks, then restarts each in place with its session, name, and permission
   mode. It skips any that's working or waiting on you, or has unsent text,
   background work, or a pending `/loop` or cron job.
 
-`claude-hibernate migrate --dry-run` shows the same list from a terminal.
+`electric-sheep migrate --dry-run` shows the same list from a terminal.
 
 ## Credits
 
 Telling whether Claude is working, idle, or waiting on a dialog uses the
 agent-detection rules from [herdr](https://github.com/herdrdev/herdr)
 (Apache-2.0), which are kept up to date as Claude Code's interface changes.
-claude-hibernate bundles them and refreshes them daily. See [NOTICE](NOTICE).
+electric-sheep bundles them and refreshes them daily. See [NOTICE](NOTICE).
 
 ## Limitations
 
