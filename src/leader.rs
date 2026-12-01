@@ -1,5 +1,5 @@
-//! `electric-sheep __pty-leader <claude|pi> [args...]`: the session leader on
-//! the PTY the wrapper owns. It runs claude (or pi) in its own process group so that
+//! `electric-sheep __pty-leader <claude|codex> [args...]`: the session leader on
+//! the PTY the wrapper owns. It runs claude (or codex) in its own process group so that
 //! group is not orphaned: the kernel discards a self-sent SIGTSTP in an
 //! orphaned group, which would break Claude's Ctrl+Z. When claude stops, the
 //! leader stops too, which the wrapper sees and turns into a real suspend.

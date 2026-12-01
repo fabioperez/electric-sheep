@@ -1,4 +1,4 @@
-# The real claude/pi vanish for a few seconds while they update themselves.
+# The real claude/codex vanish for a few seconds while they update themselves.
 # Start them through src/retry.rs so that window is a wait, not a failure.
 disallowed-methods = [
   { path = "std::process::Command::spawn", reason = "use retry::spawn (or retry::spawn_now when the caller retries itself)" },

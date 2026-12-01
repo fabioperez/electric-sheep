@@ -1,9 +1,15 @@
-//! electric-sheep: free the memory of idle Claude Code (and pi) sessions.
+//! electric-sheep: free the memory of idle Claude Code (and Codex) sessions.
 //!
-//! Invoked through a `claude` or `pi` symlink it is the shim: interactive
+//! Invoked through a `claude` or `codex` symlink it is the shim: interactive
 //! sessions run under the hibernating wrapper, everything else execs the real
 //! program.
 //! Invoked as `electric-sheep` it is the management CLI.
+//!
+//! macOS only: memory pressure comes from `sysctl`, open files from `lsof`,
+//! and process tables from the system `ps`.
+
+#[cfg(not(target_os = "macos"))]
+compile_error!("electric-sheep runs on macOS only");
 
 mod args;
 mod detect;
@@ -17,7 +23,6 @@ mod leader;
 mod leftovers;
 mod memory;
 mod migrate;
-mod pi;
 mod retry;
 mod session;
 mod state;
@@ -32,8 +37,6 @@ electric-sheep: free the memory of idle Claude Code sessions
 usage:
   claude [args...]                   via the shim: run Claude, hibernate when idle
   electric-sheep run [args...]     same, without the shim
-  pi [args...]                       via the `pi` shim: the same for pi sessions
-  electric-sheep pi [args...]      same, without the shim
   codex [args...]                    via the `codex` shim: the same for Codex sessions
   electric-sheep codex [args...]   same, without the shim
   electric-sheep status [--json|--watch]  wrapped sessions, their state and memory
@@ -47,7 +50,7 @@ usage:
                                      conversation that was asleep before a reboot
   electric-sheep migrate [--dry-run|--confirm] [--only PANE...] [--exclude PANE...]
                                      move claude agents already running in herdr panes under the wrapper
-  electric-sheep install [--write-rc]  put the `claude` (and `pi`) shims on PATH
+  electric-sheep install [--write-rc]  put the `claude` (and `codex`) shims on PATH
   electric-sheep uninstall
   electric-sheep config            show the effective config
   electric-sheep config set <key> <value>
@@ -101,17 +104,6 @@ fn asleep(args: Vec<String>) -> anyhow::Result<i32> {
     session::Session::new(agent, real, flags)?.run_asleep(id.clone(), title, since)
 }
 
-fn pi_shim(args: Vec<String>) -> anyhow::Result<i32> {
-    let cfg = state::Config::load();
-    let real = args::find_real_pi(cfg.real_pi.as_deref(), args::Wait::ForUpdate)
-        .ok_or_else(|| anyhow::anyhow!("electric-sheep: real `pi` not found (set real_pi in {})", state::config_path().display()))?;
-    if !pi::wants_wrapping(&args) {
-        let err = retry::exec(std::process::Command::new(&real).arg0("pi").args(&args));
-        anyhow::bail!("exec {}: {err}", real.display());
-    }
-    session::Session::new(session::Agent::Pi, real, args)?.run()
-}
-
 fn codex_shim(args: Vec<String>) -> anyhow::Result<i32> {
     let cfg = state::Config::load();
     let real = args::find_real_codex(cfg.real_codex.as_deref(), args::Wait::ForUpdate)
@@ -131,15 +123,12 @@ fn main() {
 
     let result = if invoked_as == "claude" {
         shim(rest)
-    } else if invoked_as == "pi" {
-        pi_shim(rest)
     } else if invoked_as == "codex" {
         codex_shim(rest)
     } else {
         let (cmd, tail) = rest.split_first().map(|(c, t)| (c.as_str(), t.to_vec())).unwrap_or(("", vec![]));
         match cmd {
             "run" => shim(tail),
-            "pi" => pi_shim(tail),
             "codex" => codex_shim(tail),
             "__pty-leader" if !tail.is_empty() => Ok(leader::run(&tail[0], &tail[1..])),
             "__migrate-later" if tail.len() == 1 => Ok(migrate::run_later(&tail[0])),

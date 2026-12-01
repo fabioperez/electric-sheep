@@ -1,4 +1,4 @@
-//! Running the real `claude` or `pi`, tolerating their self-updates.
+//! Running the real `claude` or `codex`, tolerating their self-updates.
 //!
 //! Both update in place (npm reinstalls the package), and for a few seconds
 //! the binary is missing, not yet executable, or busy being written. A start

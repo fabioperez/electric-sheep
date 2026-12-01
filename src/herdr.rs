@@ -1,6 +1,6 @@
 //! Optional integration with herdr (https://herdr.dev), active when the
 //! wrapper runs inside a herdr pane. Herdr already recognizes the wrapper as a
-//! `claude` (or `pi`) agent because it is invoked through a symlink of that
+//! `claude` (or `codex`) agent because it is invoked through a symlink of that
 //! name; this only adds a sidebar label while the session sleeps.
 
 use std::process::{Command, Stdio};

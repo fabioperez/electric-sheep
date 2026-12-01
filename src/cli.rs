@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 
-use crate::args::{Wait, find_real_claude, find_real_codex, find_real_pi};
+use crate::args::{Wait, find_real_claude, find_real_codex};
 use crate::herdr;
 use crate::memory;
 use crate::state::{Config, Hold, Status, config_path, now, shim_dir};
@@ -299,7 +299,7 @@ fn config_with(text: &str, key: &str, value: &str) -> Result<String> {
         ),
         Some(_) => toml::Value::String(value.into()),
         // Unset by default, so not in the defaults table.
-        None if matches!(key, "real_claude" | "real_pi" | "real_codex") => toml::Value::String(value.into()),
+        None if matches!(key, "real_claude" | "real_codex") => toml::Value::String(value.into()),
         None => bail!("unknown config key {key}"),
     };
     // The key's own line is rewritten (or one added), so comments and the
@@ -349,17 +349,13 @@ pub fn install(write_rc: bool) -> Result<()> {
     symlink(&exe, &shim)?;
     println!("shim       {} -> {}", shim.display(), exe.display());
     println!("real       {}", real.display());
-    // pi is optional: shim it only where it is installed.
-    let real_pi = find_real_pi(cfg.real_pi.as_deref(), Wait::No);
-    if let Some(real_pi) = &real_pi {
-        let pi_shim = dir.join("pi");
-        let _ = std::fs::remove_file(&pi_shim);
-        symlink(&exe, &pi_shim)?;
-        println!("shim       {} -> {}", pi_shim.display(), exe.display());
-        println!("real       {}", real_pi.display());
+    // A `pi` shim left by a version that wrapped pi would now shadow the
+    // real one and run nothing.
+    if std::fs::remove_file(dir.join("pi")).is_ok() {
+        println!("removed    {} (pi is no longer wrapped)", dir.join("pi").display());
     }
 
-    // Codex too, where it is installed.
+    // Codex is optional: shim it only where it is installed.
     if let Some(real_codex) = find_real_codex(cfg.real_codex.as_deref(), Wait::No) {
         let codex_shim = dir.join("codex");
         let _ = std::fs::remove_file(&codex_shim);
@@ -371,9 +367,6 @@ pub fn install(write_rc: bool) -> Result<()> {
     let path = config_path();
     if !path.exists() {
         cfg.real_claude.get_or_insert_with(|| real.to_string_lossy().into_owned());
-        if let Some(p) = &real_pi {
-            cfg.real_pi.get_or_insert_with(|| p.to_string_lossy().into_owned());
-        }
         std::fs::create_dir_all(path.parent().unwrap())?;
         std::fs::write(&path, toml::to_string_pretty(&cfg)?)?;
         println!("config     {}", path.display());
@@ -449,7 +442,7 @@ pub fn unwrapped_claudes() -> Vec<u32> {
         .filter(|&&(pid, ppid, tty, args)| {
             let argv0 = args.split_whitespace().next().unwrap_or("");
             argv0.rsplit('/').next() == Some("claude")
-                && !matches!(tty, "?" | "??" | "-") // headless: claude -p from scripts
+                && tty != "??" // headless: claude -p from scripts
                 && !args.split_whitespace().any(|a| a == "-p" || a == "--print")
                 && !is_wrapper(args)
                 && !is_wrapper(args_of(ppid))

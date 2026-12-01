@@ -94,41 +94,12 @@ pub fn parse_swapusage(s: &str) -> (Option<f64>, Option<f64>) {
     (field("total"), field("free"))
 }
 
-fn meminfo_mb(s: &str, name: &str) -> Option<f64> {
-    let line = s.lines().find(|l| l.starts_with(name))?;
-    line.split_whitespace().nth(1)?.parse::<f64>().ok().map(|kb| kb / 1024.0)
-}
-
-/// `/proc/meminfo`: `SwapTotal:  8388604 kB`.
-pub fn parse_meminfo(s: &str) -> (Option<f64>, Option<f64>) {
-    (meminfo_mb(s, "SwapTotal:"), meminfo_mb(s, "SwapFree:"))
-}
-
-/// Linux has no pressure level of its own to read without privileges on
-/// every kernel, so one is read off `MemAvailable`, the kernel's estimate
-/// of what can still be handed out without swapping: under 15% of memory is
-/// 2 (warn), under 5% is 4 (critical), on macOS's scale.
-pub fn meminfo_level(s: &str) -> Option<u32> {
-    let (total, available) = (meminfo_mb(s, "MemTotal:")?, meminfo_mb(s, "MemAvailable:")?);
-    (total > 0.0).then(|| match available / total {
-        share if share < 0.05 => 4,
-        share if share < 0.15 => 2,
-        _ => 1,
-    })
-}
-
 pub fn pressure() -> Pressure {
-    if cfg!(target_os = "macos") {
-        let (total, free) = sysctl("vm.swapusage").map(|s| parse_swapusage(&s)).unwrap_or_default();
-        Pressure {
-            level: sysctl("kern.memorystatus_vm_pressure_level").and_then(|s| s.parse().ok()),
-            swap_free_mb: free,
-            swap_total_mb: total,
-        }
-    } else {
-        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-        let (total, free) = parse_meminfo(&meminfo);
-        Pressure { level: meminfo_level(&meminfo), swap_free_mb: free, swap_total_mb: total }
+    let (total, free) = sysctl("vm.swapusage").map(|s| parse_swapusage(&s)).unwrap_or_default();
+    Pressure {
+        level: sysctl("kern.memorystatus_vm_pressure_level").and_then(|s| s.parse().ok()),
+        swap_free_mb: free,
+        swap_total_mb: total,
     }
 }
 
@@ -201,18 +172,7 @@ garbage line
     fn reads_swap() {
         let (total, free) = parse_swapusage("total = 33792.00M  used = 32953.06M  free = 838.94M  (encrypted)");
         assert_eq!((total, free), (Some(33792.0), Some(838.94)));
-        let (total, free) = parse_meminfo("MemTotal: 100 kB\nSwapTotal:       2097152 kB\nSwapFree:        1048576 kB\n");
-        assert_eq!((total, free), (Some(2048.0), Some(1024.0)));
-    }
-
-    #[test]
-    fn reads_a_pressure_level_off_available_memory() {
-        let meminfo = |available: u64| format!("MemTotal:       16000000 kB\nMemFree:          100000 kB\nMemAvailable:   {available} kB\n");
-        assert_eq!(meminfo_level(&meminfo(8_000_000)), Some(1));
-        assert_eq!(meminfo_level(&meminfo(2_000_000)), Some(2));
-        assert_eq!(meminfo_level(&meminfo(500_000)), Some(4));
-        assert_eq!(meminfo_level("MemTotal: 16000000 kB\n"), None); // a kernel without MemAvailable
-        assert_eq!(meminfo_level(""), None);
+        assert_eq!(parse_swapusage(""), (None, None));
     }
 
     #[test]

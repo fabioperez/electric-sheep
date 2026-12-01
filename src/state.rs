@@ -36,9 +36,9 @@ pub fn runtime_dir() -> PathBuf {
     if private_dir(&dir) {
         return dir;
     }
-    // Not this user's alone (on Linux without XDG_RUNTIME_DIR it is under
-    // the shared /tmp, where someone else can make it first). What is read
-    // from here decides which processes are stopped and what Claude loads.
+    // Not this user's alone (with TMPDIR unset the temp dir is the shared
+    // /tmp, where someone else can make it first). What is read from here
+    // decides which processes are stopped and what Claude loads.
     let own = state_dir().join("run");
     private_dir(&own);
     own
@@ -90,8 +90,6 @@ pub struct Config {
     pub exclude_dirs: Vec<String>,
     /// The real claude binary; found on PATH when unset.
     pub real_claude: Option<String>,
-    /// The real pi binary; found on PATH when unset.
-    pub real_pi: Option<String>,
     /// The real codex binary; found on PATH when unset.
     pub real_codex: Option<String>,
     /// Compact a big sleeping conversation before its prompt cache expires,
@@ -107,14 +105,12 @@ pub struct Config {
     /// shorter wait. 0 turns the check off.
     pub rss_cap_mb: u64,
     /// Memory pressure (1 normal, 2 warn, 4 critical) at or above which
-    /// idle sessions sleep after the shorter wait. 0 turns it off. macOS
-    /// reports the level itself; on Linux it is read off the share of
-    /// memory still available (under 15%: 2, under 5%: 4).
+    /// idle sessions sleep after the shorter wait. 0 turns it off. The
+    /// level is macOS's own (`kern.memorystatus_vm_pressure_level`).
     pub pressure_level: u32,
     /// Less swap than this left also counts as short on memory. Off (0)
     /// unless set: macOS adds swap files as it needs them, so little free
-    /// swap is its normal state, and a Linux machine set up with a small
-    /// swap would always count as short.
+    /// swap is its normal state.
     pub swap_free_mb: u64,
     /// After the agent exits, stop the processes it started and left running.
     pub cleanup_leftovers: bool,
@@ -141,7 +137,6 @@ impl Default for Config {
             enabled: true,
             exclude_dirs: vec![],
             real_claude: None,
-            real_pi: None,
             real_codex: None,
             compact_while_asleep: true,
             sleep_with_draft: true,
@@ -264,7 +259,7 @@ impl HookState {
 #[serde(default)]
 pub struct Status {
     pub pid: u32,
-    /// "claude" or "pi"; empty in files written before pi support (claude).
+    /// "claude" or "codex"; empty in files written before there was a second agent (claude).
     pub agent: String,
     pub cwd: String,
     pub session_id: Option<String>,
@@ -525,7 +520,6 @@ pub fn cleanup(pid: u32) {
     let _ = fs::remove_file(Status::path(pid));
     let _ = fs::remove_file(HookState::path(pid));
     let _ = fs::remove_file(HookState::path(pid).with_extension("lock"));
-    let _ = fs::remove_file(crate::pi::PiState::path(pid));
     let _ = fs::remove_file(crate::draft::out_path(pid));
     let _ = fs::remove_file(crate::draft::in_path(pid));
 }

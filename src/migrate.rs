@@ -101,10 +101,8 @@ fn is_wrapper(p: &Value) -> bool {
     if base.starts_with("python") || argv.iter().any(|a| NAMES.iter().any(|n| a.contains(n))) {
         return true;
     }
-    // After an upgrade the old binary shows as "electric-sheep (deleted)".
-    let exe = p["pid"].as_u64().and_then(|pid| std::fs::read_link(format!("/proc/{pid}/exe")).ok());
-    exe.is_some_and(|e| NAMES.iter().any(|n| e.to_string_lossy().trim_end_matches(" (deleted)").ends_with(&format!("/{n}"))))
-        || std::fs::canonicalize(argv0).ok().is_some_and(|e| e.file_name().and_then(|f| f.to_str()).is_some_and(|f| NAMES.contains(&f)))
+    // A shim: `claude` that is a link to this binary.
+    std::fs::canonicalize(argv0).ok().is_some_and(|e| e.file_name().and_then(|f| f.to_str()).is_some_and(|f| NAMES.contains(&f)))
 }
 
 fn is_claude(p: &Value) -> bool {
@@ -269,9 +267,7 @@ fn check(agent: &Value, later: bool) -> Verdict {
         return Verdict::Skip("Remote Control is on".into());
     }
     let argv = proc_["argv"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-    let cwd = proc_["cwd"].as_str().map(str::to_string)
-        .or_else(|| std::fs::read_link(format!("/proc/{pid}/cwd")).ok().map(|p| p.to_string_lossy().into_owned()));
-    let Some(cwd) = cwd else { return Verdict::Skip("working directory unknown".into()) };
+    let Some(cwd) = proc_["cwd"].as_str().map(str::to_string) else { return Verdict::Skip("working directory unknown".into()) };
     let mode = crate::state::last_permission_mode(&path, &session_id);
     Verdict::Move(Plan {
         pane, session_id, pid, argv, cwd, mode,

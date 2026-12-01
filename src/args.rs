@@ -145,17 +145,6 @@ pub fn find_real_claude(configured: Option<&str>, wait: Wait) -> Option<PathBuf>
     )
 }
 
-/// The real pi, found the same way.
-pub fn find_real_pi(configured: Option<&str>, wait: Wait) -> Option<PathBuf> {
-    find_real(
-        wait,
-        "pi",
-        configured,
-        &[".local/bin/pi", ".npm-global/bin/pi", ".local/share/fnm/aliases/default/bin/pi", ".bun/bin/pi"],
-        &["/usr/local/bin/pi", "/opt/homebrew/bin/pi", "/usr/bin/pi"],
-    )
-}
-
 /// The real codex, found the same way.
 pub fn find_real_codex(configured: Option<&str>, wait: Wait) -> Option<PathBuf> {
     find_real(

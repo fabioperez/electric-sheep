@@ -157,8 +157,7 @@ pub fn session_id_of(log: &Path) -> Option<String> {
     uuid_shaped.then(|| id.to_string())
 }
 
-/// A session log's path, from text naming open files (`lsof -Fn` output, or
-/// one `/proc/<pid>/fd` link).
+/// A session log's path, from text naming open files (`lsof -Fn` output).
 fn log_in(text: &str) -> Option<PathBuf> {
     text.lines()
         .map(|l| l.strip_prefix('n').unwrap_or(l))
@@ -170,10 +169,6 @@ fn log_in(text: &str) -> Option<PathBuf> {
 /// The session log a running codex has open. None before the first prompt:
 /// Codex creates it then.
 pub fn open_log(pid: u32) -> Option<PathBuf> {
-    // Linux: the links are there to read.
-    if let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) {
-        return fds.flatten().filter_map(|e| fs::read_link(e.path()).ok()).find_map(|p| log_in(&p.to_string_lossy()));
-    }
     let out = Command::new("lsof").args(["-a", "-p", &pid.to_string(), "-d", "0-999", "-Fn"]).output().ok()?;
     log_in(&String::from_utf8_lossy(&out.stdout))
 }
@@ -182,16 +177,6 @@ pub fn open_log(pid: u32) -> Option<PathBuf> {
 /// this conversation. Codex keeps its session's log open while it runs.
 pub fn opened_by(log: &Path) -> Option<u32> {
     let me = std::process::id();
-    if Path::new("/proc/self/fd").is_dir() {
-        // Linux: every process's open files are there to read.
-        return fs::read_dir("/proc").ok()?.flatten()
-            .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-            .filter(|pid| *pid != me)
-            .find(|pid| {
-                fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten()
-                    .any(|fd| fs::read_link(fd.path()).is_ok_and(|p| p == log))
-            });
-    }
     let out = Command::new("lsof").arg("-t").arg("--").arg(log).output().ok()?;
     String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse::<u32>().ok()).find(|pid| *pid != me)
 }
@@ -225,7 +210,7 @@ pub fn terminals_below(ps: &str, codex: u32) -> usize {
             }
         }
     }
-    procs.iter().filter(|p| below.contains(&p.0) && !matches!(p.2, "?" | "??" | "-") && p.2 != own).count()
+    procs.iter().filter(|p| below.contains(&p.0) && p.2 != "??" && p.2 != own).count()
 }
 
 /// Commands Codex started in background terminals are still running, going

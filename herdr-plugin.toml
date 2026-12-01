@@ -3,7 +3,7 @@ name = "electric-sheep"
 version = "0.1.0"
 min_herdr_version = "0.7.5"
 description = "Hibernate idle Claude Code agents (~300 MB to ~2 MB each) and wake them on the first keystroke"
-platforms = ["linux", "macos"]
+platforms = ["macos"]
 
 # Installs the electric-sheep binary into cargo's bin directory, which stays
 # put across plugin updates (the `claude` shim points at it). Needs cargo.

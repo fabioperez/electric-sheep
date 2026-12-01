@@ -5,7 +5,6 @@
 //! reports it to `<pid>.draft` when it changes (checked every second); the
 //! wrapper takes the draft from it just before stopping Claude. On a resume
 //! the mod puts the draft back with `$.prompt.fill()`.
-//! pi: its extension does the same with the editor (pi.rs).
 //!
 //! The wrapper passes the draft to the resumed process in `<pid>.draft-in`,
 //! named by ELECTRIC_SHEEP_DRAFT_IN, and removes the file once it is back.
