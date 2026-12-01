@@ -32,7 +32,7 @@ use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
 
 use crate::state::{Config, Hold, HookState, Status, journal, now};
-use crate::{args, codex, compact, detect, draft, herdr, hook, leftovers, memory, summary};
+use crate::{args, codex, compact, detect, draft, herdr, hook, leftovers, memory, screen, summary};
 
 nix::ioctl_read_bad!(get_winsize, libc::TIOCGWINSZ, Winsize);
 nix::ioctl_write_ptr_bad!(set_winsize, libc::TIOCSWINSZ, Winsize);
@@ -274,6 +274,8 @@ pub struct Session {
     last_exchange: Option<(String, String)>,
     /// While asleep: why the last key did not wake it.
     notice: Option<String>,
+    /// The time asleep as the sleep screen last showed it ("12 min").
+    drawn_ago: std::cell::RefCell<String>,
     /// Ctrl+C on the sleep screen: leave the session closed and exit.
     leaving: bool,
     /// The Claude pid and session last written as terminal labels.
@@ -403,6 +405,7 @@ impl Session {
             branch: None,
             last_exchange: None,
             notice: None,
+            drawn_ago: Default::default(),
             leaving: false,
             labelled: (None, None),
             in_hc: herdr::terminal().is_some(),
@@ -1372,6 +1375,10 @@ impl Session {
     /// While asleep, compact the conversation when Claude would have, had it
     /// stayed open: one headless `/compact` before the prompt cache expires.
     fn tick_asleep(&mut self) {
+        // The screen says how long it has been asleep: keep that true.
+        if !self.hung_up && screen::ago(now() - self.status.since) != *self.drawn_ago.borrow() {
+            self.draw_sleep_screen();
+        }
         if self.summary.pending
             && let Some(id) = self.status.session_id.clone()
         {
@@ -1515,80 +1522,34 @@ impl Session {
     }
 
     fn draw_sleep_screen(&self) {
-        let title = &self.status.title;
-        let mut s = String::new();
-        // Undo the modes claude left on: kitty keyboard, bracketed paste,
-        // mouse reporting, alternate screen; then show the cursor and clear.
-        s.push_str(RESET_MODES);
-        s.push_str("\x1b[2J\x1b[H");
-        s.push_str(&format!("\x1b]0;💤 {title}\x07"));
-        let since = chrono_like(self.status.since);
-        let freed = if self.status.freed_kb > 0 { format!(" · freed {} MB", self.status.freed_kb / 1024) } else { String::new() };
         let ws = winsize();
-        let cols = ws.ws_col as usize;
-        let mut lines = vec![
-            String::new(),
-            format!("  💤  hibernated — {title}"),
-            String::new(),
-            where_line(&self.status.cwd, self.branch.as_deref(), cols),
-            format!("  session {}", self.status.session_id.as_deref().unwrap_or("?")),
-            format!("  asleep since {since}{freed}"),
-            self.compacted_at.map(|t| format!("  compacted at {}, before the prompt cache expired", chrono_like(t))).unwrap_or_default(),
-            String::new(),
-        ];
-        if let Some(d) = self.draft.as_deref() {
-            lines.push("  unsent draft, back in the prompt on wake:".to_string());
-            lines.extend(draft::preview(d, cols, 8));
-            lines.push(String::new());
-        }
-        let mut lines: Vec<String> = lines.into_iter().map(|l| l.chars().take(cols).collect()).collect();
-        // The summary takes the rows that are left; its lines come cut to
-        // the width already (and carry a style, which a cut would break).
-        let footer = if self.notice.is_some() { 5 } else { 3 };
-        let room = (ws.ws_row as usize).saturating_sub(lines.len() + footer);
-        if let Some(text) = &self.summary.text {
-            let summary = summary::lines(text, cols, room);
-            if !summary.is_empty() {
-                lines.extend(summary);
-                lines.push(String::new());
-            }
-        } else {
-            // No summary (yet): where the conversation stood, in its own words.
-            let mut room = room;
-            if self.summary.pending {
-                lines.push("  \x1b[2msummarizing the conversation…\x1b[0m".to_string());
-                lines.push(String::new());
-                room = room.saturating_sub(2);
-            } else if let Some(why) = &self.summary.warn {
-                lines.push(format!("  \x1b[2mno summary: {}\x1b[0m", why.chars().take(cols.saturating_sub(18)).collect::<String>()));
-                lines.push(String::new());
-                room = room.saturating_sub(2);
-            }
-            if let Some((asked, answered)) = &self.last_exchange
-                && room >= 4
-            {
-                let width = cols.saturating_sub(6);
-                let asked = summary::wrap(asked, width, 3.min(room / 3));
-                let answered = summary::wrap(answered, width, room.saturating_sub(asked.len() + 1));
-                for (i, l) in asked.iter().enumerate() {
-                    lines.push(format!("  \x1b[2m{} {l}\x1b[0m", if i == 0 { "❯" } else { " " }));
-                }
-                for (i, l) in answered.iter().enumerate() {
-                    lines.push(format!("  {} {l}", if i == 0 { "⏺" } else { " " }));
-                }
-                lines.push(String::new());
-            }
-        }
-        if let Some(notice) = &self.notice {
-            lines.extend(summary::wrap(notice, cols.saturating_sub(4), 2).into_iter().map(|l| format!("  \x1b[1m{l}\x1b[0m")));
-            lines.push(String::new());
-        }
-        lines.push("  press any key to resume \x1b[2m· ctrl+c for the shell\x1b[0m".to_string());
-        for line in lines {
+        let asleep_secs = now() - self.status.since;
+        let view = screen::View {
+            title: &self.status.title,
+            cwd: &self.status.cwd,
+            branch: self.branch.as_deref(),
+            asleep_secs,
+            freed_kb: self.status.freed_kb,
+            session_id: self.status.session_id.as_deref(),
+            compacted: self.compacted_at.map(chrono_like),
+            draft: self.draft.as_deref(),
+            summary: &self.summary,
+            summary_model: &self.cfg.summary_model,
+            last_exchange: self.last_exchange.as_ref(),
+            notice: self.notice.as_deref(),
+        };
+        // Undo the modes claude left on: kitty keyboard, bracketed paste,
+        // mouse reporting, alternate screen; then show the cursor. Each line
+        // is written over what was there and the rest erased, so a redraw
+        // (the time asleep moving on) does not flash.
+        let mut s = format!("{RESET_MODES}\x1b[H\x1b]0;💤 {}\x07", self.status.title);
+        for line in screen::lines(&view, ws.ws_col as usize, ws.ws_row as usize) {
             s.push_str(&line);
-            s.push_str("\r\n");
+            s.push_str("\x1b[K\r\n");
         }
+        s.push_str("\x1b[J");
         out(s.as_bytes());
+        *self.drawn_ago.borrow_mut() = screen::ago(asleep_secs);
     }
 
     /// Shown while claude resumes, with what has been typed so far so the
@@ -1743,26 +1704,6 @@ pub(crate) fn log(msg: &str) {
 /// Ctrl+C as a terminal sends it: ETX, or kitty-protocol CSI 99;5 u.
 const CTRL_C: &[&[u8]] = &[b"\x03", b"\x1b[99;5u"];
 
-/// The folder and its branch on one line of `cols`: a long path loses its
-/// start, not the branch.
-fn where_line(cwd: &str, branch: Option<&str>, cols: usize) -> String {
-    let branch = branch.map(|b| format!(" · {b}")).unwrap_or_default();
-    let folder = tilde(cwd);
-    let room = cols.saturating_sub(4 + branch.chars().count()).max(8);
-    let len = folder.chars().count();
-    let folder = if len > room { format!("…{}", folder.chars().skip(len - (room - 1)).collect::<String>()) } else { folder };
-    format!("  {folder}{branch}")
-}
-
-/// A path with the home folder as `~`.
-fn tilde(path: &str) -> String {
-    match std::env::var("HOME") {
-        Ok(home) if !home.is_empty() && path == home => "~".into(),
-        Ok(home) if !home.is_empty() && path.starts_with(&format!("{home}/")) => format!("~{}", &path[home.len()..]),
-        _ => path.to_string(),
-    }
-}
-
 /// Enter as a terminal sends it: CR, or kitty-protocol CSI 13 u.
 const ENTERS: &[&[u8]] = &[b"\r", b"\x1b[13u", b"\x1b[13;1u"];
 
@@ -1787,16 +1728,6 @@ mod tests {
         assert!(without_terminal_reports(b"\x1b[O\x1b[I").is_empty());
         assert_eq!(without_terminal_reports(b"\x1b[Ifix"), b"fix");
         assert_eq!(without_terminal_reports(b"\x1b[A"), b"\x1b[A"); // arrow keys still wake
-    }
-
-    #[test]
-    fn a_long_folder_keeps_its_end_and_the_branch() {
-        assert_eq!(where_line("/work/app", Some("main"), 80), "  /work/app · main");
-        assert_eq!(where_line("/work/app", None, 80), "  /work/app");
-        let line = where_line("/a/very/long/path/to/the/project/folder", Some("fix/login"), 30);
-        assert!(line.ends_with("folder · fix/login"), "{line}");
-        assert!(line.starts_with("  …"));
-        assert!(line.chars().count() <= 30);
     }
 
     #[test]

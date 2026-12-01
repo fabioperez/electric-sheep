@@ -225,37 +225,6 @@ pub fn last_exchange_of(session_id: &str, agent: &str) -> Option<(String, String
     last_exchange(&digest_of(session_id, agent)?.0)
 }
 
-/// Text wrapped at spaces to `width`, at most `max` lines; a cut is marked.
-pub fn wrap(text: &str, width: usize, max: usize) -> Vec<String> {
-    let width = width.max(8);
-    let mut out: Vec<String> = vec![];
-    for para in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let mut line = String::new();
-        for word in para.split_whitespace() {
-            let word: String = word.chars().filter(|c| !c.is_control()).collect();
-            if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
-                out.push(std::mem::take(&mut line));
-            }
-            if !line.is_empty() {
-                line.push(' ');
-            }
-            // A word longer than the line is cut to it.
-            line.extend(word.chars().take(width));
-        }
-        if !line.is_empty() {
-            out.push(line);
-        }
-    }
-    if out.len() > max {
-        out.truncate(max);
-        if let Some(last) = out.last_mut() {
-            let keep: String = last.chars().take(width.saturating_sub(2)).collect();
-            *last = format!("{keep} …");
-        }
-    }
-    out
-}
-
 fn tail(path: &Path) -> Option<String> {
     let mut f = fs::File::open(path).ok()?;
     let size = f.metadata().ok()?.len();
@@ -373,35 +342,6 @@ pub fn run(session_id: &str, real: &Path, agent: &str) -> i32 {
     done(0)
 }
 
-/// The summary for the sleep screen: headings without their `##`, text and
-/// bullets wrapped to the width (a bullet's next lines indented under it),
-/// at most `max` lines.
-pub fn lines(md: &str, cols: usize, max: usize) -> Vec<String> {
-    let width = cols.saturating_sub(4).max(8);
-    let mut out: Vec<String> = vec![];
-    for l in md.lines().filter(|l| !l.trim().is_empty()) {
-        let clean: String = l.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-        let text = clean.trim();
-        if let Some(heading) = text.strip_prefix("## ") {
-            out.push(format!("  \x1b[1m{}\x1b[0m", heading.trim().chars().take(width).collect::<String>()));
-        } else if let Some(item) = text.strip_prefix("- ") {
-            for (i, part) in wrap(item, width.saturating_sub(2), usize::MAX).into_iter().enumerate() {
-                out.push(format!("  {} {part}", if i == 0 { "-" } else { " " }));
-            }
-        } else {
-            out.extend(wrap(text, width, usize::MAX).into_iter().map(|part| format!("  {part}")));
-        }
-    }
-    if out.len() > max {
-        let hidden = out.len() - max.saturating_sub(1);
-        out.truncate(max.saturating_sub(1));
-        if max > 0 {
-            out.push(format!("  … {hidden} more lines"));
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,15 +385,6 @@ mod tests {
     }
 
     #[test]
-    fn wraps_text_to_the_width() {
-        assert_eq!(wrap("one two three four", 9, 5), vec!["one two", "three", "four"]);
-        assert_eq!(wrap("a\n\nb", 20, 5), vec!["a", "b"]);
-        assert_eq!(wrap("one two three four five six", 9, 2), vec!["one two", "three …"]);
-        assert_eq!(wrap("abcdefghijklmnop", 8, 3), vec!["abcdefgh"]);
-        assert!(wrap("", 20, 3).is_empty());
-    }
-
-    #[test]
     fn strips_wrappers_even_when_unclosed() {
         assert_eq!(without_wrappers("a<system-reminder>x</system-reminder>b<system_instruction>y</system_instruction>c"), "abc");
         assert_eq!(without_wrappers("keep <system-reminder>never closed"), "keep <system-reminder>never closed");
@@ -473,18 +404,5 @@ mod tests {
         let tidied = tidy(&long).unwrap();
         assert_eq!(tidied.lines().count(), MAX_LINES);
         assert!(!tidied.contains("\n\n"));
-    }
-
-    #[test]
-    fn lays_out_the_sleep_screen_lines() {
-        let md = "## About\nFixing the flaky auth test in the api repo.\n## Open points\n- None.\n";
-        let l = lines(md, 80, 10);
-        assert_eq!(l, vec!["  \x1b[1mAbout\x1b[0m", "  Fixing the flaky auth test in the api repo.", "  \x1b[1mOpen points\x1b[0m", "  - None."]);
-        // Narrow: wrapped, a bullet's next lines under its text.
-        assert_eq!(lines("- one two three four", 14, 5), vec!["  - one two", "    three", "    four"]);
-        assert_eq!(lines("one two three four five", 14, 5), vec!["  one two", "  three four", "  five"]);
-        // Short on rows: the rest is counted.
-        assert_eq!(lines("a\nb\nc\nd", 80, 2), vec!["  a", "  … 3 more lines"]);
-        assert!(lines(md, 80, 0).is_empty());
     }
 }

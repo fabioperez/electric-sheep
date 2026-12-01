@@ -26,22 +26,22 @@ about 2 seconds.
 | 50 sessions | ~15 GB  | **100 MB** |
 
 ```
-  💤  hibernated — Fix flaky auth test
+  💤 Fix flaky auth test
+  api  ·  fix-auth-test  ·  asleep 2 h  ·  freed 312 MB  ·  36c15390
+  ──────────────────────────────────────────────────────────────────────────
 
-  ~/dev/api · fix-auth-test
-  session 36c15390-577f-4ced-97db-20dfc9db7735
-  asleep since Oct 24 09:12 · freed 312 MB
+  ❯ can you pin the clock in the token test and run the suite 20 times?
 
-  About
-  Fixing the flaky auth test in the api repo.
+  ⏺ Summary (Sonnet)
+    About
+    Fixing the flaky auth test in the api repo.
+    Last steps
+    • Pinned the clock in the token test; the suite passed 20 runs in a row
+    Open points
+    • The same race in the refresh path is not fixed yet
 
-  Last steps
-  - Pinned the clock in the token test; the suite passed 20 runs in a row
-
-  Open points
-  - The same race in the refresh path is not fixed yet
-
-  press any key to resume · ctrl+c for the shell
+  ──────────────────────────────────────────────────────────────────────────
+  Any key wakes it up  ·  what you type lands in the prompt  ·  ^C shell
 ```
 
 Works with **Claude Code** and **Codex**, on **macOS**.
@@ -182,12 +182,14 @@ To spare something, add a regex for its command line to `cleanup_keep`.
 
 <br>
 
-The sleep screen shows the folder, the git branch, the session id, how long
-the session has been asleep and how much memory that freed.
+The header shows the title, then the folder, the git branch, how long the
+session has been asleep, how much memory that freed, and the start of the
+session id (enough to name it to `wake`, `sleep` or `hold`).
 
-For Claude sessions it also shows a summary: what the conversation was about,
-the last steps, and what is still open. Until the summary is ready, you see
-your last message and Claude's answer.
+Under it is your last message, and for Claude sessions a summary: what the
+conversation was about, the last steps, and what is still open. Until the
+summary is ready, you see Claude's last answer instead. Markdown in either is
+rendered: bold, `code`, lists and tables.
 
 **What is sent where.** The summary is written by `claude -p` on your own
 Claude account. It receives the end of the conversation, tool output included,
