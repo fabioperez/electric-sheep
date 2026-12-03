@@ -49,6 +49,8 @@ const REVEAL_AFTER: Duration = Duration::from_secs(8);
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Screen changes closer together than this are one burst of activity.
 const BURST_GAP: Duration = Duration::from_secs(5);
+/// How long after a resize the agent may still be redrawing for the new size.
+const RESIZE_SETTLE: Duration = Duration::from_secs(5);
 const KILL_GRACE: Duration = Duration::from_secs(15);
 /// How often the agent's process tree is read, and the memory check redone.
 const SAMPLE_EVERY: Duration = Duration::from_secs(30);
@@ -229,6 +231,8 @@ pub struct Session {
     last_change: Instant,
     /// The compaction (its PreCompact time) already accounted for.
     compact_seen: f64,
+    /// When the terminal last changed size.
+    resized_at: Option<Instant>,
     last_output: Instant,
     screen_hash: u64,
     /// When the user last typed; compared with the last submitted prompt to
@@ -373,6 +377,7 @@ impl Session {
             compact_seen: 0.0,
             last_output: Instant::now(),
             screen_hash: 0,
+            resized_at: None,
             last_input_at: 0.0,
             status: Status {
                 pid: me,
@@ -847,13 +852,19 @@ impl Session {
         } else if let Some(child) = &self.child
             && child.stopping_since.is_none() {
                 write_all(child.master.as_raw_fd(), data);
-                self.last_activity = Instant::now();
-                self.last_input_at = now();
+                // Claude still gets everything, but only keys are use: a
+                // focus or theme report must not restart the idle clock, nor
+                // pass for typing when a draft is looked for.
+                if !without_terminal_reports(data).is_empty() {
+                    self.last_activity = Instant::now();
+                    self.last_input_at = now();
+                }
             }
     }
 
     fn resize(&mut self) {
         let ws = winsize();
+        self.resized_at = Some(Instant::now());
         self.parser.screen_mut().set_size(nz(ws.ws_row), nz(ws.ws_col));
         if let Some(c) = &self.child {
             unsafe {
@@ -1147,9 +1158,12 @@ impl Session {
         // its own; only the conversation and the prompt count as activity.
         detect::through_prompt_box(&self.parser.screen().contents()).hash(&mut h);
         let hash = h.finish();
+        // Nor is the redraw after a resize (a new split, a display coming
+        // back): the same conversation, wrapped for the new size.
+        let reflowing = self.resized_at.is_some_and(|t| t.elapsed() < RESIZE_SETTLE);
         if hash != self.screen_hash {
             self.screen_hash = hash;
-            if !compacting {
+            if !compacting && !reflowing {
                 if self.last_change.elapsed() >= BURST_GAP {
                     self.prev_activity = self.last_activity;
                 }
