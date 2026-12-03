@@ -51,6 +51,8 @@ const READY_TIMEOUT: Duration = Duration::from_secs(30);
 const BURST_GAP: Duration = Duration::from_secs(5);
 /// How long after a resize the agent may still be redrawing for the new size.
 const RESIZE_SETTLE: Duration = Duration::from_secs(5);
+/// How long the terminal may take to answer a cursor-position query.
+const CURSOR_REPLY_WAIT: Duration = Duration::from_secs(5);
 const KILL_GRACE: Duration = Duration::from_secs(15);
 /// How often the agent's process tree is read, and the memory check redone.
 const SAMPLE_EVERY: Duration = Duration::from_secs(30);
@@ -60,34 +62,86 @@ const DRAFT_WAIT: Duration = Duration::from_secs(8);
 /// bracketed paste, mouse and focus reporting, alternate screen; show the cursor.
 const RESET_MODES: &str = "\x1b[<u\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?1049l\x1b[?25h\x1b[0m";
 
-/// Input the terminal generates on its own: focus in and out. It must not
-/// count as a keystroke (or the session wakes when its pane is focused).
+/// The length of a report at the start of `rest`, if one is there. Reports
+/// are what the terminal sends on its own, not keypresses: focus in/out,
+/// light/dark reports (CSI ? 997 ; n n), other CSI ? / CSI > replies (DSR,
+/// DA, DECRQM, kitty keyboard flags), and OSC/DCS/APC strings (color
+/// queries, XTVERSION).
+fn report_len(rest: &[u8]) -> Option<usize> {
+    if rest.starts_with(b"\x1b[I") || rest.starts_with(b"\x1b[O") {
+        return Some(3);
+    }
+    if rest.len() > 2 && rest[0] == 0x1b && rest[1] == b'[' && (rest[2] == b'?' || rest[2] == b'>') {
+        let end = rest[3..].iter().position(|b| (0x40..=0x7e).contains(b));
+        return Some(end.map_or(rest.len(), |e| 3 + e + 1));
+    }
+    if rest.len() > 1 && rest[0] == 0x1b && matches!(rest[1], b']' | b'P' | b'_') {
+        let mut j = 2;
+        while j < rest.len() && rest[j] != 0x07 && !rest[j..].starts_with(b"\x1b\\") {
+            j += 1;
+        }
+        return Some(if j >= rest.len() { j } else if rest[j] == 0x07 { j + 1 } else { j + 2 });
+    }
+    None
+}
+
+/// The length of a cursor-position reply (CSI row ; col R) at the start of
+/// `rest`, if one is there.
+fn cursor_reply_len(rest: &[u8]) -> Option<usize> {
+    let body = rest.strip_prefix(b"\x1b[")?;
+    let end = body.iter().position(|b| !b.is_ascii_digit() && *b != b';')?;
+    let mut parts = body[..end].split(|b| *b == b';');
+    let two_numbers = parts.next().is_some_and(|p| !p.is_empty())
+        && parts.next().is_some_and(|p| !p.is_empty())
+        && parts.next().is_none();
+    (body[end] == b'R' && two_numbers).then_some(2 + end + 1)
+}
+
+/// How many times the agent asks the terminal where the cursor is (CSI 6 n)
+/// in this output. Codex asks after every resize.
+fn cursor_queries(output: &[u8]) -> u32 {
+    output.windows(4).filter(|w| *w == b"\x1b[6n").count() as u32
+}
+
+/// The input without what the terminal sends on its own. On the sleep
+/// screen only the rest wakes the session: focusing its pane or a theme
+/// change must not.
 fn without_terminal_reports(data: &[u8]) -> Vec<u8> {
-    // Replies the terminal sends on its own are not keypresses: focus in/out,
-    // light/dark reports (CSI ? 997 ; n n), other CSI ? / CSI > replies
-    // (DSR, DA, DECRQM, kitty keyboard flags), and OSC/DCS/APC strings
-    // (color queries, XTVERSION). A theme change must not wake every session.
     let mut out = Vec::with_capacity(data.len());
     let mut i = 0;
     while i < data.len() {
-        let rest = &data[i..];
-        if rest.starts_with(b"\x1b[I") || rest.starts_with(b"\x1b[O") {
-            i += 3;
-        } else if rest.len() > 2 && rest[0] == 0x1b && rest[1] == b'[' && (rest[2] == b'?' || rest[2] == b'>') {
-            let end = rest[3..].iter().position(|b| (0x40..=0x7e).contains(b));
-            i += end.map_or(rest.len(), |e| 3 + e + 1);
-        } else if rest.len() > 1 && rest[0] == 0x1b && matches!(rest[1], b']' | b'P' | b'_') {
-            let mut j = 2;
-            while j < rest.len() && rest[j] != 0x07 && !rest[j..].starts_with(b"\x1b\\") {
-                j += 1;
+        match report_len(&data[i..]) {
+            Some(n) => i += n,
+            None => {
+                out.push(data[i]);
+                i += 1;
             }
-            i += if j >= rest.len() { j } else if rest[j] == 0x07 { j + 1 } else { j + 2 };
-        } else {
-            out.push(data[i]);
-            i += 1;
         }
     }
     out
+}
+
+/// Whether the input to a running agent holds anything from the person: a
+/// key, a paste, the mouse. Reports are not use, and neither is the answer
+/// to a cursor-position query of the agent's: `cursor_asked` counts the
+/// queries still unanswered, and each reply found takes one off. With no
+/// query pending the same bytes are a key (xterm sends CSI 1;2R for
+/// Shift+F3).
+fn is_use(data: &[u8], cursor_asked: &mut u32) -> bool {
+    let (mut used, mut i) = (false, 0);
+    while i < data.len() {
+        let rest = &data[i..];
+        if let Some(n) = report_len(rest) {
+            i += n;
+        } else if *cursor_asked > 0 && let Some(n) = cursor_reply_len(rest) {
+            *cursor_asked -= 1;
+            i += n;
+        } else {
+            used = true;
+            i += 1;
+        }
+    }
+    used
 }
 
 #[cfg(test)]
@@ -104,6 +158,77 @@ mod report_tests {
         assert_eq!(f(b"\x1b[A"), b"\x1b[A");
         assert_eq!(f(b"\r"), b"\r");
         assert_eq!(f(b"\x1b"), b"\x1b");
+    }
+
+    fn used(data: &[u8]) -> bool {
+        super::is_use(data, &mut 0)
+    }
+
+    #[test]
+    fn reports_are_not_use() {
+        assert!(!used(b"\x1b[I"));
+        assert!(!used(b"\x1b[O\x1b[I"));
+        assert!(!used(b"\x1b[?997;1n"));
+        assert!(!used(b"\x1b]11;rgb:fdfd/f6f6/e3e3\x1b\\"));
+        assert!(!used(b""));
+    }
+
+    #[test]
+    fn keys_paste_and_mouse_are_use() {
+        assert!(used(b"a"));
+        assert!(used(b"\r"));
+        assert!(used(b"\x1b")); // Escape
+        assert!(used(b"\x1b[A"));
+        assert!(used(b"\x1b[97;5u")); // kitty-encoded key
+        assert!(used(b"\x1b[<0;12;7M")); // a click
+        assert!(used(b"\x1b[<64;12;7M")); // the wheel
+        assert!(used(b"\x1b[200~pasted\x1b[201~"));
+        assert!(used(b"\x1b[Ia")); // a report and a key in one read
+        assert!(used(b"\x1b[?997;1n\x1b[O\r"));
+    }
+
+    #[test]
+    fn a_report_split_across_reads_counts_as_use() {
+        // Nothing is kept between reads, so both halves look like keys: the
+        // session stays awake, never the reverse.
+        assert!(used(b"\x1b["));
+        assert!(used(b"I"));
+    }
+
+    #[test]
+    fn a_cursor_reply_is_use_only_when_nothing_asked() {
+        // Asked by the agent (Codex, after a resize): the terminal's answer.
+        let mut asked = 1;
+        assert!(!super::is_use(b"\x1b[10;1R", &mut asked));
+        assert_eq!(asked, 0);
+        // Not asked: xterm's Shift+F3.
+        assert!(super::is_use(b"\x1b[1;2R", &mut asked));
+        // One query answers one reply.
+        let mut asked = 1;
+        assert!(super::is_use(b"\x1b[10;1R\x1b[1;2R", &mut asked));
+        assert_eq!(asked, 0);
+        // Replies next to reports and keys.
+        let mut asked = 2;
+        assert!(!super::is_use(b"\x1b[I\x1b[3;4R\x1b[40;120R", &mut asked));
+        let mut asked = 1;
+        assert!(super::is_use(b"\x1b[3;4Rx", &mut asked));
+        assert_eq!(asked, 0);
+    }
+
+    #[test]
+    fn recognises_cursor_replies_and_queries() {
+        use super::{cursor_queries, cursor_reply_len as len};
+        assert_eq!(len(b"\x1b[10;1R"), Some(7));
+        assert_eq!(len(b"\x1b[10;1Rx"), Some(7));
+        assert_eq!(len(b"\x1b[R"), None); // F3 in some terminals
+        assert_eq!(len(b"\x1b[1R"), None);
+        assert_eq!(len(b"\x1b[1;2;3R"), None);
+        assert_eq!(len(b"\x1b[;2R"), None);
+        assert_eq!(len(b"\x1b[1;2S"), None); // Shift+F4
+        assert_eq!(len(b"\x1b[1;2"), None);
+        assert_eq!(cursor_queries(b"\x1b[?2026h\x1b[6n\x1b[H\x1b[6n"), 2);
+        assert_eq!(cursor_queries(b"\x1b[?6n\x1b[16n"), 0);
+        assert_eq!(cursor_queries(b"\x1b[6"), 0);
     }
 }
 
@@ -233,6 +358,10 @@ pub struct Session {
     compact_seen: f64,
     /// When the terminal last changed size.
     resized_at: Option<Instant>,
+    /// Cursor-position queries of the agent's that the terminal has been
+    /// shown and has not answered yet, and when the last one was shown.
+    cursor_asked: u32,
+    cursor_asked_at: Instant,
     last_output: Instant,
     screen_hash: u64,
     /// When the user last typed; compared with the last submitted prompt to
@@ -378,6 +507,8 @@ impl Session {
             last_output: Instant::now(),
             screen_hash: 0,
             resized_at: None,
+            cursor_asked: 0,
+            cursor_asked_at: Instant::now(),
             last_input_at: 0.0,
             status: Status {
                 pid: me,
@@ -818,7 +949,10 @@ impl Session {
                     self.parser.process(&buf[..n]);
                     match &mut self.waking {
                         Some(w) if !w.revealed => w.output.extend_from_slice(&buf[..n]),
-                        _ => out(&buf[..n]),
+                        _ => {
+                            out(&buf[..n]);
+                            self.shown(cursor_queries(&buf[..n]));
+                        }
                     }
                 }
             }
@@ -832,9 +966,24 @@ impl Session {
             && !w.revealed {
                 w.revealed = true;
                 out(b"\x1b[2J\x1b[H");
-                out(&std::mem::take(&mut w.output));
+                let held = std::mem::take(&mut w.output);
+                out(&held);
                 herdr::mark_awake(self.agent.name());
+                self.shown(cursor_queries(&held));
             }
+    }
+
+    /// The terminal was just shown this many cursor-position queries; its
+    /// answers are on their way. Queries it never answered are forgotten.
+    fn shown(&mut self, queries: u32) {
+        if queries == 0 {
+            return;
+        }
+        if self.cursor_asked_at.elapsed() >= CURSOR_REPLY_WAIT {
+            self.cursor_asked = 0;
+        }
+        self.cursor_asked += queries;
+        self.cursor_asked_at = Instant::now();
     }
 
     fn on_input(&mut self, data: &[u8]) {
@@ -852,10 +1001,14 @@ impl Session {
         } else if let Some(child) = &self.child
             && child.stopping_since.is_none() {
                 write_all(child.master.as_raw_fd(), data);
-                // Claude still gets everything, but only keys are use: a
-                // focus or theme report must not restart the idle clock, nor
-                // pass for typing when a draft is looked for.
-                if !without_terminal_reports(data).is_empty() {
+                // The agent still gets everything, but only what the person
+                // did is use: a focus or theme report, or the answer to the
+                // agent's own cursor query, must not restart the idle clock,
+                // nor pass for typing when a draft is looked for.
+                if self.cursor_asked_at.elapsed() >= CURSOR_REPLY_WAIT {
+                    self.cursor_asked = 0;
+                }
+                if is_use(data, &mut self.cursor_asked) {
                     self.last_activity = Instant::now();
                     self.last_input_at = now();
                 }
@@ -864,8 +1017,13 @@ impl Session {
 
     fn resize(&mut self) {
         let ws = winsize();
-        self.resized_at = Some(Instant::now());
-        self.parser.screen_mut().set_size(nz(ws.ws_row), nz(ws.ws_col));
+        // A SIGWINCH also comes when only the pixel size changed (another
+        // font size, another display): nothing is redrawn for that.
+        let (rows, cols) = (nz(ws.ws_row), nz(ws.ws_col));
+        if self.parser.screen().size() != (rows, cols) {
+            self.resized_at = Some(Instant::now());
+        }
+        self.parser.screen_mut().set_size(rows, cols);
         if let Some(c) = &self.child {
             unsafe {
                 let _ = set_winsize(c.master.as_raw_fd(), &ws);
@@ -1071,7 +1229,9 @@ impl Session {
                 // Let the echo of the last keys land before showing the screen.
                 std::thread::sleep(Duration::from_millis(100));
                 self.pump_output(&mut vec![0u8; 64 * 1024]);
-                self.last_input_at = now();
+                if is_use(&held, &mut 0) {
+                    self.last_input_at = now();
+                }
             }
             self.finish_waking();
             return;
@@ -1169,7 +1329,11 @@ impl Session {
                 }
                 self.last_activity = self.last_activity.max(self.last_output);
             }
-            self.last_change = Instant::now();
+            // The redraw is not a burst of changes either: a real one right
+            // after it must still remember the activity before itself.
+            if !reflowing {
+                self.last_change = Instant::now();
+            }
             self.status.held_by = None; // re-evaluated once idle again
         }
         if let Some(id) = hooks.session_id {
