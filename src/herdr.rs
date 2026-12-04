@@ -23,9 +23,66 @@ pub fn notify(title: &str, body: &str) {
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
-/// The Herdr app terminal this runs in, if any.
+/// The Herdr app terminal this runs in, if any. `HC_TERMINAL_ID` is
+/// inherited by everything started below that terminal, including a wrapper
+/// an agent runs itself (testing electric-sheep, say): that one would label
+/// the outer terminal, and its labels outlive it. So a wrapper with another
+/// agent above it is not that terminal's. tmux, ssh and the like are fine:
+/// only an agent in between counts.
 pub fn terminal() -> Option<String> {
-    std::env::var("HC_TERMINAL_ID").ok().filter(|t| !t.is_empty())
+    static T: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let t = std::env::var("HC_TERMINAL_ID").ok().filter(|t| !t.is_empty())?;
+        if let Some(above) = agent_above() {
+            crate::session::log(&format!("{above} runs above this wrapper: not labelling terminal {t}"));
+            return None;
+        }
+        Some(t)
+    })
+    .clone()
+}
+
+/// The programs an agent above this process would be.
+const AGENTS: &[&str] = &["claude", "codex", "electric-sheep"];
+
+/// The first ancestor that is an agent (or another wrapper), if any.
+fn agent_above() -> Option<String> {
+    let out = Command::new("ps").args(["-A", "-o", "pid=,ppid=,args="]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    let table = String::from_utf8_lossy(&out.stdout);
+    let procs: std::collections::HashMap<u32, (u32, String)> = table
+        .lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            let pid = w.next()?.parse().ok()?;
+            let ppid = w.next()?.parse().ok()?;
+            Some((pid, (ppid, w.next().unwrap_or_default().to_string())))
+        })
+        .collect();
+    first_agent(std::os::unix::process::parent_id(), &procs)
+}
+
+fn first_agent(mut pid: u32, procs: &std::collections::HashMap<u32, (u32, String)>) -> Option<String> {
+    for _ in 0..64 {
+        if pid <= 1 {
+            return None;
+        }
+        let (ppid, argv0) = procs.get(&pid)?;
+        let name = argv0.rsplit('/').next().unwrap_or(argv0).trim_start_matches('-');
+        if AGENTS.contains(&name) {
+            return Some(format!("{name} (pid {pid})"));
+        }
+        pid = *ppid;
+    }
+    None
+}
+
+/// A new wrapper in this terminal: whatever slept here before is gone (a
+/// wrapper killed outright never clears its labels), so the Sleeping list
+/// must not show it.
+pub fn clear_stale() {
+    let mut labels = vec!["hibernated=".to_string()];
+    labels.extend(SLEEP_LABELS.iter().map(|k| format!("{k}=")));
+    hc_labels(&labels);
 }
 
 /// herdr-core (`hc`, used by the Herdr app): labels on the terminal, which
@@ -150,6 +207,17 @@ pub fn report_idle(app: &str) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_wrapper_below_an_agent_is_not_the_terminals() {
+        use std::collections::HashMap;
+        let p = |v: &[(u32, u32, &str)]| v.iter().map(|&(a, b, c)| (a, (b, c.to_string()))).collect::<HashMap<_, _>>();
+        // zsh (terminal) → tmux client → bash: no agent above.
+        assert_eq!(super::first_agent(30, &p(&[(10, 1, "-zsh"), (20, 10, "tmux"), (30, 20, "bash")])), None);
+        // zsh → claude shim (wrapper) → claude → bash → test wrapper.
+        let nested = p(&[(10, 1, "-zsh"), (20, 10, "/Users/x/.local/bin/claude"), (30, 20, "claude"), (40, 30, "/bin/bash")]);
+        assert_eq!(super::first_agent(40, &nested).as_deref(), Some("claude (pid 30)"));
+    }
+
     use super::*;
 
     #[test]

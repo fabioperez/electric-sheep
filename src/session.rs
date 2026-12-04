@@ -801,6 +801,7 @@ impl Session {
 
     pub fn run(mut self) -> Result<i32> {
         let signals = Signals::install()?;
+        herdr::clear_stale();
         match self.agent {
             Agent::Claude => detect::refresh_in_background("claude"),
             Agent::Codex => detect::refresh_in_background("codex"),
