@@ -801,7 +801,7 @@ impl Session {
 
     pub fn run(mut self) -> Result<i32> {
         let signals = Signals::install()?;
-        herdr::clear_stale();
+        herdr::clear_stale(self.agent.name());
         match self.agent {
             Agent::Claude => detect::refresh_in_background("claude"),
             Agent::Codex => detect::refresh_in_background("codex"),
@@ -831,6 +831,8 @@ impl Session {
         // comes back knows it held a sleeping session (`asleep <id>`).
         if self.asleep && !self.hung_up {
             herdr::mark_awake(self.agent.name());
+        } else if self.asleep {
+            herdr::keep_labels();
         }
         crate::state::cleanup(self.me);
     }
